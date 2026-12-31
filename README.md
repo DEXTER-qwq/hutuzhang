@@ -8,7 +8,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/platform-macOS-111111?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.2.0-1F5136?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-1F5136?style=flat-square">
   <img alt="Python" src="https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square">
 </p>
@@ -54,7 +54,7 @@
 仓库不提交打包产物。到 **GitHub Releases** 下载：
 
 ```
-hutuzhang-1.2.0-macos-arm64.zip
+hutuzhang-1.3.0-macos-arm64.zip
 ```
 
 解压后双击 `糊涂账.app`。首次打开若提示“无法验证开发者”，右键 → 打开，或：
@@ -339,7 +339,7 @@ assets/           图标和截图
 产物：
 
 - `dist/糊涂账.app`（arm64，约 41 MB）
-- `hutuzhang-1.2.0-macos-arm64.zip`（约 17 MB）
+- `hutuzhang-1.3.0-macos-arm64.zip`（约 14 MB）
 
 构建脚本会设置 `PYINSTALLER_CONFIG_DIR`，避免写入系统缓存目录；版本号从 `app/version.py` 读取并写入 App，然后做 ad-hoc 签名。版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 

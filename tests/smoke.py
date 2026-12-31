@@ -888,6 +888,194 @@ def main():
         nob2 = req("GET", "/api/overview?month=" + current_month)[1]["trend"][-1]["nobudget_cents"]
         check(nob2 == nob0, "trend no-budget restores")
 
+        print("\n[refund anti-hijack & alipay scheme-A categories]")
+        # 1. Closed order + paired refund cancels out cleanly (no ghost 0.90, no hijacking unrelated burger order!)
+        pair_csv = alipay_csv([
+            ["2026-11-30 19:48:00", "餐饮美食", "美团", "/",
+             "退款-川味肉片五常大米(示例店)", "不计收支", "20.68",
+             "招商银行储蓄卡(1234)", "退款成功", "ORD-CLOSE-1_REF", "M-CLOSE-1", ""],
+            ["2026-11-30 19:45:00", "餐饮美食", "美团", "/",
+             "川味肉片五常大米(示例店)", "支出", "20.68",
+             "招商银行储蓄卡(1234)", "交易关闭", "ORD-CLOSE-1", "M-CLOSE-1", ""],
+            ["2026-11-29 18:50:00", "餐饮美食", "美团", "/",
+             "某品牌汉堡（示例店）", "支出", "19.78",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-TST-1", "M-TST-1", ""],
+            ["2026-11-28 19:41:00", "餐饮美食", "美团", "/",
+             "川味肉片五常大米(示例店)", "支出", "20.48",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-XCL-1", "M-XCL-1", ""],
+            ["2026-11-27 22:17:00", "日用百货", "清风旗舰店", "/",
+             "清风丝柔金装抽纸24包整箱装", "支出", "32.90",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-QF-1", "M-QF-1", ""],
+            ["2026-11-26 13:39:00", "交通出行", "城市轨道交通集团", "/",
+             "城市地铁(中心站--火车站)", "支出", "2.00",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-SUB-1", "M-SUB-1", ""],
+            ["2026-11-25 21:45:00", "充值缴费", "中国联通", "/",
+             "为138****0000交费200.00元", "支出", "197.99",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-CU-1", "M-CU-1", ""],
+        ])
+        code, prev_p = req("POST", "/api/import/preview?filename=pair.csv", raw=pair_csv)
+        check(code == 200 and prev_p["skipped"].get("原路退款已抵消") == 1,
+              "closed-order refund paired & cancelled", prev_p.get("skipped"))
+        code, imp_p = req("POST", "/api/import?filename=pair.csv&mode=merge", raw=pair_csv)
+        check(code == 200 and imp_p["imported"] == 5 and imp_p["refunds"] == 0 and imp_p["unmatched_refunds"] == 0,
+              "paired refund imports zero ghosts", imp_p)
+
+        code, tst = req("GET", "/api/entries?month=2026-11&q=某品牌汉堡")
+        check(tst["total"] == 1 and tst["items"][0]["amount_cents"] == 1978 and tst["items"][0]["refund_cents"] == 0,
+              "burger order untouched by paired refund", tst["items"][0] if tst["items"] else None)
+
+        code, xcl = req("GET", "/api/entries?month=2026-11&q=川味肉片")
+        check(xcl["total"] == 1 and xcl["items"][0]["category_label"] == "食品餐饮 · 晚餐",
+              "wuchang rice restaurant maps to dinner not grain", xcl["items"][0] if xcl["items"] else None)
+
+        code, qf = req("GET", "/api/entries?month=2026-11&q=清风丝柔")
+        check(qf["total"] == 1 and qf["items"][0]["category_label"] == "购物消费 · 日用百货",
+              "tissue 24-pack stays daily goods not clothing", qf["items"][0] if qf["items"] else None)
+
+        code, sub = req("GET", "/api/entries?month=2026-11&q=城市地铁")
+        check(sub["total"] == 1 and sub["items"][0]["category_label"] == "出行交通 · 公共交通",
+              "metro to train station stays public transit", sub["items"][0] if sub["items"] else None)
+
+        code, cu = req("GET", "/api/entries?month=2026-11&q=中国联通")
+        check(cu["total"] == 1 and cu["items"][0]["category_label"] == "居家生活 · 话费宽带",
+              "unicom bill maps to phone/broadband", cu["items"][0] if cu["items"] else None)
+
+        # 2. Even an orphan Meituan refund (without closed order in CSV) must NOT hijack unrelated burger order!
+        orphan_ref = alipay_csv([
+            ["2026-11-30 20:10:00", "餐饮美食", "美团", "/",
+             "退款-完全不同的烧烤店", "不计收支", "20.68",
+             "招商银行储蓄卡(1234)", "退款成功", "ORD-ORPHAN-1", "", ""],
+        ])
+        code, orph = req("POST", "/api/import?filename=orphan.csv&mode=merge", raw=orphan_ref)
+        check(code == 200 and orph["refunds"] == 0 and orph["unmatched_refunds"] == 1,
+              "aggregator orphan refund does not hijack unrelated order", orph)
+        code, tst2 = req("GET", "/api/entries?month=2026-11&q=某品牌汉堡")
+        check(tst2["items"][0]["amount_cents"] == 1978 and tst2["items"][0]["refund_cents"] == 0,
+              "burger order still intact after orphan meituan refund", tst2["items"][0])
+
+        print("\n[delete by date range / whole month]")
+        code, bad_rng = req("POST", "/api/entries/delete-range", {
+            "date_from": "2026-11-30", "date_to": "2026-11-01", "dry_run": True,
+        })
+        check(code == 422, "rejects inverted date range", code)
+        code, dr_prev = req("POST", "/api/entries/delete-range", {
+            "date_from": "2026-11-01", "date_to": "2026-11-30", "dry_run": True,
+        })
+        check(code == 200 and dr_prev["count"] == 6 and dr_prev["deleted"] == 0,
+              "delete-range dry run counts whole month", dr_prev)
+        code, dr_del = req("POST", "/api/entries/delete-range", {
+            "date_from": "2026-11-01", "date_to": "2026-11-30", "dry_run": False,
+        })
+        check(code == 200 and dr_del["deleted"] == 6, "delete-range removes whole month", dr_del)
+        code, after_nov = req("GET", "/api/entries?month=2026-11")
+        check(after_nov["total"] == 0, "november empty after range delete", after_nov["total"])
+        code, still_oct = req("GET", "/api/entries?month=2026-10")
+        check(still_oct["total"] > 0, "other months untouched after range delete", still_oct["total"])
+
+        print("\n[contextual inspector scope filters]")
+        # Seed distinct entries in 2026-07 covering daily, nobudget, fixed, work, exclude_stats, uncategorized
+        lunch_cat = next(c for c in meta_now["categories"] if c["name"] == "午餐" and c["parent_id"] == food_cat["id"])
+        req("PUT", "/api/budgets", {"category_id": food_cat["id"], "amount": 500})
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-05 12:00", "amount": 35, "category_id": lunch_cat["id"],
+            "usage": "personal", "note": "scope-daily-lunch",
+        })
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-06 12:00", "amount": 200, "category_id": food_cat["id"],
+            "usage": "personal", "exclude_budget": True, "note": "scope-nobudget-food",
+        })
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-07 12:00", "amount": 88, "category_id": food_cat["id"],
+            "usage": "personal", "exclude_daily": True, "note": "scope-fixed-food",
+        })
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-08 12:00", "amount": 150, "category_id": food_cat["id"],
+            "usage": "work", "note": "scope-work-food",
+        })
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-09 12:00", "amount": 99, "category_id": food_cat["id"],
+            "usage": "personal", "exclude_stats": True, "exclude_budget": True, "note": "scope-xstats-food",
+        })
+        req("POST", "/api/entries", {
+            "occurred_at": "2026-07-10 12:00", "amount": 42, "category_id": None,
+            "usage": "personal", "note": "scope-uncategorized",
+        })
+
+        code, b_jul = req("GET", "/api/budget?month=2026-07")
+        food_bud = next(i for i in b_jul["items"] if i["category_id"] == food_cat["id"])
+        code, e_bud = req("GET", f"/api/entries?month=2026-07&scope=budget&kind=expense&category_id={food_cat['id']}")
+        check(e_bud["expense_cents"] == food_bud["spent_cents"] == 3500 and e_bud["total"] == 1,
+              "entries scope=budget matches budget exact cent", (e_bud["expense_cents"], food_bud["spent_cents"]))
+
+        for sc_name in ("all", "personal", "nobudget", "work"):
+            code, st_sc = req("GET", f"/api/stats?period=month&key=2026-07&scope={sc_name}")
+            cat_row = next((c for c in st_sc["categories"] if c["id"] == food_cat["id"]), None)
+            expected_cents = cat_row["amount_cents"] if cat_row else 0
+            expected_cnt = cat_row["count"] if cat_row else 0
+            code, e_sc = req("GET", f"/api/entries?month=2026-07&scope=stats_{sc_name}&kind=expense&category_id={food_cat['id']}")
+            check(e_sc["expense_cents"] == expected_cents and e_sc["total"] == expected_cnt,
+                  f"entries scope=stats_{sc_name} matches stats exact cent",
+                  (e_sc["expense_cents"], expected_cents, e_sc["total"], expected_cnt))
+
+        code, e_uncat = req("GET", "/api/entries?month=2026-07&scope=stats_all&kind=expense&uncategorized=1")
+        check(e_uncat["total"] == 1 and e_uncat["expense_cents"] == 4200,
+              "entries uncategorized=1 matches uncategorized slice", e_uncat)
+
+        code, e_meal = req("GET", f"/api/entries?month=2026-07&scope=meals&kind=expense&category_id={lunch_cat['id']}&exact_category=1")
+        check(e_meal["total"] == 1 and e_meal["expense_cents"] == 3500,
+              "entries scope=meals matches meal average category", e_meal)
+
+        print("\n[delete-range cross-month refund rollback & health check]")
+        # Import a 2026-05 expense, then import a 2026-06 batch containing a 2026-06 expense + a refund hitting the 2026-05 expense
+        may_csv = alipay_csv([
+            ["2026-05-20 12:00:00", "酒店旅游", "跨月酒店测试公司", "/",
+             "跨月住宿订单-XM998877", "支出", "300.00",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-MAY-1", "", ""],
+        ])
+        req("POST", "/api/import?filename=may.csv&mode=merge", raw=may_csv)
+        jun_csv = alipay_csv([
+            ["2026-06-05 12:00:00", "餐饮美食", "六月快餐店", "/",
+             "午餐", "支出", "25.00",
+             "招商银行储蓄卡(1234)", "交易成功", "ORD-JUN-1", "", ""],
+            ["2026-06-06 10:00:00", "退款", "跨月酒店测试公司", "/",
+             "退款-跨月住宿订单-XM998877", "不计收支", "100.00",
+             "招商银行储蓄卡(1234)", "退款成功", "ORD-JUN-REF", "", ""],
+        ])
+        code, jun_imp = req("POST", "/api/import?filename=jun.csv&mode=merge", raw=jun_csv)
+        check(code == 200 and jun_imp["refunds"] == 1, "cross-month refund applied", jun_imp)
+        code, may_after = req("GET", "/api/entries?month=2026-05&q=XM998877")
+        check(may_after["items"][0]["amount_cents"] == 20000 and may_after["items"][0]["refund_cents"] == 10000,
+              "may entry reduced by june refund", may_after["items"][0])
+
+        # Dry-run delete-range on 2026-06 must report 1 cross-month refund to restore + emptied batch(es)
+        code, jun_prev = req("POST", "/api/entries/delete-range", {
+            "date_from": "2026-06-01", "date_to": "2026-06-30", "dry_run": True,
+        })
+        check(code == 200 and jun_prev["restored_refunds"] == 1 and jun_prev["restored_cents"] == 10000
+              and jun_prev["cleaned_batches"] >= 1,
+              "delete-range dry_run previews cross-month refund rollback", jun_prev)
+
+        # Real delete-range on 2026-06 restores May entry to 300.00 & removes empty June batch!
+        code, jun_del = req("POST", "/api/entries/delete-range", {
+            "date_from": "2026-06-01", "date_to": "2026-06-30", "dry_run": False,
+        })
+        check(code == 200 and jun_del["restored_refunds"] == 1 and jun_del["cleaned_batches"] >= 1,
+              "delete-range rolls back cross-month refund & cleans empty batch", jun_del)
+        code, may_restored = req("GET", "/api/entries?month=2026-05&q=XM998877")
+        check(may_restored["items"][0]["amount_cents"] == 30000 and may_restored["items"][0]["refund_cents"] == 0,
+              "may entry fully restored after june range delete", may_restored["items"][0])
+        code, imps_now = req("GET", "/api/imports")
+        check(all(b["id"] != jun_imp["batch_id"] for b in imps_now["items"]),
+              "emptied june import batch removed")
+
+        # Health check endpoint & rebuild-rollups
+        code, hc = req("GET", "/api/settings/health-check")
+        check(code == 200 and isinstance(hc["rollup_drift"], list) and len(hc["rollup_drift"]) == 0,
+              "health-check reports zero rollup drift", hc)
+        check(hc["uncategorized"] >= 1, "health-check detects uncategorized entries", hc["uncategorized"])
+        code, rb = req("POST", "/api/settings/rebuild-rollups", {})
+        check(code == 200 and rb["ok"] is True, "rebuild-rollups succeeds", rb)
+
         print(f"\n{passed} passed, {failed} failed")
         return 0 if failed == 0 else 1
     finally:

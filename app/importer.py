@@ -10,8 +10,6 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from openpyxl import load_workbook
-
 from . import db, rules
 
 ONE_WOOD_KEYS = ("日期", "金额", "收支类型")
@@ -50,6 +48,23 @@ ALIPAY_CATEGORY_MAP = {
 }
 
 ALIPAY_OK_STATUS = {"交易成功", "等待确认收货", "交易完成", "退款成功", "部分退款成功"}
+
+# 聚合支付平台名不能单独作为退款匹配依据（必须叠加具体店名/商品名或订单号）
+AGGREGATOR_PARTIES = {
+    "美团", "美团点评", "美团外卖", "淘宝", "天猫", "拼多多",
+    "京东", "饿了么", "抖音", "微信支付", "支付宝",
+}
+
+# 支付宝原生「交易分类」→ 糊涂账二级分类直通映射（优先采信支付宝，避免泛词猜歪）
+ALIPAY_CHILD_MAP = {
+    "日用百货": "日用百货",
+    "服饰装扮": "服饰鞋包",
+    "数码电器": "手机数码",
+    "美容美发": "美妆护肤",
+    "酒店旅游": "旅游度假",
+    "运动户外": "运动健身",
+    "水电煤": "水电燃气",
+}
 
 WECHAT_BAD_STATUS = ("失败", "撤销", "关闭", "取消", "过期")
 
@@ -142,53 +157,48 @@ def _is_milk_tea(text: str) -> bool:
     return any(w.lower() in body for w in MILK_TEA_WORDS)
 
 
-# 一级分类确定后，再按商户 / 商品 / 时间落到软件内的二级分类
+# 方案 A：一级分类与支付宝对齐，仅在必要场景做高准确率细分（移除单字/易误判词如"包"、"大米"）
 CHILD_RULES = {
     "食品餐饮": [
         ("奶茶", MILK_TEA_WORDS),
-        ("饮料酒水", ("咖啡", "饮料", "酒水", "星巴克", "瑞幸", "可乐", "矿泉水")),
-        ("休闲零食", ("零食", "良品铺子", "三只松鼠", "百草味", "来伊份", "坚果")),
-        ("生鲜食品", ("生鲜", "菜市场", "买菜", "水果", "盒马", "超市", "山姆")),
-        ("早餐", ("早餐", "包子", "豆浆", "油条", "煎饼", "粥")),
+        ("饮料酒水", ("咖啡", "星巴克", "瑞幸", "库迪", "Manner", "饮料", "酒水", "可乐", "矿泉水")),
+        ("休闲零食", ("零食", "薯片", "卤蛋", "良品铺子", "三只松鼠", "百草味", "来伊份", "坚果", "膨化", "仙贝", "雪饼")),
+        ("生鲜食品", ("生鲜", "菜市场", "买菜", "水果", "盒马", "山姆")),
+        ("早餐", ("早餐", "早饭", "包子", "豆浆", "油条", "煎饼", "粥")),
         ("午餐", ("午餐", "午饭", "中饭", "中午")),
         ("晚餐", ("晚餐", "晚饭", "夜宵", "宵夜")),
-        ("粮油调味", ("粮油", "调味", "大米", "食用油")),
-        ("请客吃饭", ("请客", "聚餐", "宴请")),
     ],
     "出行交通": [
+        # 地铁 / 公交必须排在火车之前，避免「城市地铁(...--火车站)」被误判为火车！
+        ("公共交通", ("地铁", "轨道交通", "公交", "巴士", "单车", "骑行", "哈啰")),
         ("打车", ("滴滴", "打车", "出租车", "网约车", "花小猪", "曹操", "T3", "高德打车",
                   "首汽", "礼橙", "阳光出行")),
-        ("火车", ("铁路", "12306", "高铁", "动车", "火车")),
         ("飞机", ("航空", "机票", "航班", "飞机")),
+        ("火车", ("铁路", "12306", "高铁", "动车", "火车")),
         ("加油停车", ("加油", "停车", "高速", "ETC", "洗车")),
-        ("公共交通", ("地铁", "公交", "轨道交通", "巴士", "单车", "骑行", "哈啰")),
     ],
     "购物消费": [
         ("手机数码", ("数码", "电器", "手机", "电脑", "相机", "耳机", "小米", "苹果", "华为")),
-        ("虚拟充值", ("充值", "会员", "游戏", "点卡", "Steam", "视频会员")),
-        ("服饰鞋包", ("服饰", "服装", "鞋", "包", "优衣库", "衣服", "裤", "帽")),
+        ("虚拟充值", ("充值", "会员", "点卡", "Steam", "视频会员")),
+        ("服饰鞋包", ("服饰", "服装", "羽绒服", "外套", "T恤", "衬衫", "裤子", "鞋子", "运动鞋",
+                      "优衣库", "箱包", "背包", "手提包", "钱包", "皮包")),
         ("美妆护肤", ("美妆", "护肤", "化妆", "面膜", "口红", "香水")),
-        ("办公用品", ("办公", "文具", "打印")),
-        ("装修装饰", ("装修", "装饰", "建材")),
-        ("日常家居", ("家居", "日用家居", "宜家")),
-        ("日用百货", ("超市", "便利店", "日用", "百货", "盒马", "山姆", "淘宝", "天猫",
-                      "京东", "拼多多", "商城", "旗舰店")),
+        ("办公用品", ("办公", "文具", "晨光", "打印")),
+        ("日用百货", ("超市", "便利店", "日用", "百货", "抽纸", "纸巾", "清洁剂", "洗衣液", "盒马", "山姆")),
     ],
     "居家生活": [
-        ("房租", ("房租", "租金")),
-        ("房租还贷", ("还贷", "房贷", "月供")),
-        ("水电燃气", ("电费", "水费", "燃气", "水电", "电力", "水务", "燃气费")),
-        ("话费宽带", ("话费", "宽带", "流量", "手机充值", "通讯")),
+        ("房租", ("房租", "租金", "租房")),
+        ("水电燃气", ("电费", "水费", "燃气", "水电", "电力", "水务", "供电", "燃气费")),
+        ("话费宽带", ("话费", "宽带", "流量", "手机充值", "通讯", "中国联通", "中国移动", "中国电信")),
         ("物业", ("物业",)),
         ("家政维修", ("家政", "保洁", "维修", "清洁")),
         ("家具家电", ("家具", "家电", "空调", "冰箱", "洗衣机")),
     ],
     "休闲娱乐": [
-        ("电影演出", ("电影", "影城", "影院", "演出", "演唱会", "话剧")),
         ("旅游度假", ("酒店", "民宿", "旅游", "门票", "景区", "度假", "旅行", "携程", "飞猪")),
+        ("电影演出", ("电影", "影城", "影院", "演出", "演唱会", "话剧")),
         ("运动健身", ("健身", "球馆", "运动", "游泳", "瑜伽")),
-        ("游戏", ("游戏", "Steam", "网吧", "点卡")),
-        ("棋牌桌游", ("棋牌", "桌游", "麻将", "剧本杀")),
+        ("游戏", ("游戏", "Steam", "Steampowered", "VALVE", "网吧", "点卡")),
         ("聚会", ("聚会", "KTV", "酒吧", "夜店")),
     ],
     "健康医疗": [
@@ -198,7 +208,7 @@ CHILD_RULES = {
         ("保险", ("保险", "医保")),
     ],
     "文化教育": [
-        ("书籍", ("书店", "图书", "书", "杂志")),
+        ("书籍", ("书店", "图书", "教材", "杂志")),
         ("课程", ("课程", "培训", "教育", "网课")),
         ("考试", ("考试", "报名", "考证")),
     ],
@@ -227,6 +237,9 @@ def _category_child(parent: str, text: str, occurred: str = "", source_cat: str 
             if any(w in body for w in words):
                 return child
         return "其他"
+    # 方案 A：支付宝已经明确细分的非餐饮分类直接对齐，绝不再用泛词二次猜歪（如"24包抽纸"不再误入服饰鞋包）
+    if parent != "食品餐饮" and source_cat in ALIPAY_CHILD_MAP:
+        return ALIPAY_CHILD_MAP[source_cat]
     for child, words in CHILD_RULES.get(parent, []):
         if any(w in body for w in words):
             return child
@@ -264,6 +277,8 @@ def _map_account(method: str) -> str:
 def _load_raw(data: bytes, filename: str) -> list[tuple]:
     name = filename.lower()
     if name.endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         ws = wb.worksheets[0]
         raw = list(ws.iter_rows(values_only=True))
@@ -332,19 +347,94 @@ def _parse_onewood(raw: list[tuple], header_idx: int) -> list[dict]:
     return out
 
 
+def _refund_core_item(item: str) -> str:
+    """Strip '退款-' prefix from refund item descriptions to extract actual merchant/product name."""
+    s = _norm(item)
+    s = re.sub(r"^(?:【?退款】?|原路退款|部分退款)[-—·:\s：]*", "", s)
+    return s.strip(" -—·，,")
+
+
 def _parse_alipay(raw: list[tuple], header_idx: int):
     header = [_norm(c) for c in raw[header_idx]]
 
-    rows: list[dict] = []
-    skipped: dict[str, int] = {}
-    statuses: dict[str, int] = {}
-
+    records = []
     for r in raw[header_idx + 1:]:
         rec = {header[i]: (r[i] if i < len(r) else None) for i in range(len(header))}
         occurred = _norm_time(rec.get("交易时间"))
         if not occurred:
             continue
+        records.append((occurred, rec))
 
+    # Pass 1: Index skipped closed expenses (e.g. "交易关闭" / "已关闭") so that
+    # paired "退款成功" rows from the same cancelled order cancel out cleanly instead
+    # of becoming orphan refunds that corrupt unrelated orders!
+    closed_order_nos: set[str] = set()
+    closed_expenses: list[dict] = []
+    for occurred, rec in records:
+        status = _norm(rec.get("交易状态")) or "未知"
+        if "关闭" not in status:
+            continue
+        cents = _to_cents(rec.get("金额"))
+        if cents <= 0:
+            continue
+        order_no = _norm(rec.get("交易订单号"))
+        merchant_no = _norm(rec.get("商家订单号"))
+        if order_no:
+            closed_order_nos.add(order_no)
+        if merchant_no:
+            closed_order_nos.add(merchant_no)
+        closed_expenses.append({
+            "date": occurred[:10],
+            "cents": cents,
+            "party": _norm(rec.get("交易对方")),
+            "item": _clean_item(rec.get("商品说明")),
+            "order_no": order_no,
+            "merchant_no": merchant_no,
+            "used": False,
+        })
+
+    def _matches_closed_order(occurred: str, cents: int, party: str, item: str,
+                              order_no: str, merchant_no: str) -> bool:
+        if order_no and order_no in closed_order_nos:
+            return True
+        if merchant_no and merchant_no in closed_order_nos:
+            return True
+        core = _refund_core_item(item)
+        # Alipay refund order_no often embeds the original order_no as prefix or substring (>= 14 chars)
+        if order_no and len(order_no) >= 14:
+            for co in closed_expenses:
+                if not co["used"] and co["order_no"] and (
+                    co["order_no"] in order_no or order_no in co["order_no"]
+                ):
+                    co["used"] = True
+                    return True
+        try:
+            ref_d = date.fromisoformat(occurred[:10])
+        except ValueError:
+            ref_d = None
+        for co in closed_expenses:
+            if co["used"] or co["cents"] != cents:
+                continue
+            if party and co["party"] and party != co["party"]:
+                continue
+            if core and co["item"] and (core == co["item"] or core in co["item"] or co["item"] in core):
+                if ref_d:
+                    try:
+                        co_d = date.fromisoformat(co["date"])
+                        if abs((ref_d - co_d).days) > 14:
+                            continue
+                    except ValueError:
+                        pass
+                co["used"] = True
+                return True
+        return False
+
+    rows: list[dict] = []
+    skipped: dict[str, int] = {}
+    statuses: dict[str, int] = {}
+
+    # Pass 2: Normalize valid rows & cancel out closed-order refunds
+    for occurred, rec in records:
         status = _norm(rec.get("交易状态")) or "未知"
         statuses[status] = statuses.get(status, 0) + 1
         if status not in ALIPAY_OK_STATUS:
@@ -364,6 +454,14 @@ def _parse_alipay(raw: list[tuple], header_idx: int):
         alipay_cat = _norm(rec.get("交易分类"))
         party = _norm(rec.get("交易对方"))
         item = _clean_item(rec.get("商品说明"))
+        order_no = _norm(rec.get("交易订单号"))
+        merchant_no = _norm(rec.get("商家订单号"))
+
+        is_refund = (flow != "支出") and ("退款" in status or (flow == "不计收支" and "退款" in item))
+        if is_refund and _matches_closed_order(occurred, cents, party, item, order_no, merchant_no):
+            skipped["原路退款已抵消"] = skipped.get("原路退款已抵消", 0) + 1
+            continue
+
         if flow == "收入":
             parent, kind = "收入", "income"
         else:
@@ -374,7 +472,6 @@ def _parse_alipay(raw: list[tuple], header_idx: int):
         note = " · ".join([p for p in (party, item) if p])
         if remark:
             note = (note + f"（{remark}）").strip()
-        is_refund = "退款" in status or (flow == "不计收支" and "退款" in item)
         if is_refund:
             note = "退款 · " + note
         if len(note) > 80:
@@ -393,6 +490,8 @@ def _parse_alipay(raw: list[tuple], header_idx: int):
             "_refund": is_refund,
             "_refund_party": party,
             "_refund_item": item,
+            "_order_no": order_no,
+            "_merchant_no": merchant_no,
             "_alipay_category": alipay_cat,
             "_key": "|".join([occurred, str(cents), party, item, flow]),
         })
@@ -566,10 +665,15 @@ def _auto_work(r: dict, cfg: dict | None = None) -> bool:
 
 def backfill_food_categories(con) -> int:
     """给旧版导入的餐饮账目补二级分类；只处理支付宝 / 微信导入，幂等。"""
+    done = con.execute("SELECT value FROM settings WHERE key='food_backfill_v1'").fetchone()
+    if done and done["value"] == "1":
+        return 0
     parent = con.execute(
         "SELECT id FROM categories WHERE parent_id IS NULL AND name='食品餐饮'"
     ).fetchone()
     if not parent:
+        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('food_backfill_v1', '1')")
+        con.commit()
         return 0
     rows = con.execute(
         """SELECT e.id, e.occurred_at, e.note, c.name, c.parent_id
@@ -594,8 +698,8 @@ def backfill_food_categories(con) -> int:
             con.execute("UPDATE entries SET category_id=?, updated_at=? WHERE id=?",
                         (cid, datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), r["id"]))
             changed += 1
-    if changed:
-        con.commit()
+    con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('food_backfill_v1', '1')")
+    con.commit()
     return changed
 
 
@@ -668,6 +772,48 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
     refunded_cents = 0
     unmatched_refunds = 0
 
+    # Pre-warm category and account lookup caches (cuts 3 SELECTs/row -> 0).
+    parent_cache: dict[str, tuple[int, str]] = {}
+    child_cache: dict[tuple[int, str], int] = {}
+    for cr in con.execute("SELECT id, parent_id, name, color FROM categories"):
+        if cr["parent_id"] is None:
+            parent_cache[cr["name"]] = (cr["id"], cr["color"] or DEFAULT_COLOR)
+        else:
+            child_cache[(cr["parent_id"], cr["name"])] = cr["id"]
+    account_cache: dict[str, int] = {
+        ar["name"]: ar["id"] for ar in con.execute("SELECT id, name FROM accounts")
+    }
+
+    def cached_category(parent_name: str, child_name: str) -> int:
+        p = parent_cache.get(parent_name)
+        if p is None:
+            pid = db._insert_category(con, parent_name, None, DEFAULT_ICON, DEFAULT_COLOR, 99)
+            p = (pid, DEFAULT_COLOR)
+            parent_cache[parent_name] = p
+        pid, color = p
+        if not child_name:
+            return pid
+        cid = child_cache.get((pid, child_name))
+        if cid is None:
+            cid = db._insert_category(con, child_name, pid, "", color, 99)
+            child_cache[(pid, child_name)] = cid
+        return cid
+
+    def cached_account(name) -> int | None:
+        s = _norm(name)
+        if not s:
+            return None
+        aid = account_cache.get(s)
+        if aid is None:
+            aid = int(
+                con.execute(
+                    "INSERT INTO accounts(name, kind, color, sort) VALUES (?, 'other', ?, 99)",
+                    (s, DEFAULT_COLOR),
+                ).lastrowid
+            )
+            account_cache[s] = aid
+        return aid
+
     for r in normal_rows:
         occurred = _norm_time(r.get("日期"))
         cents = _to_cents(r.get("金额"))
@@ -692,8 +838,8 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
             source_cat = _norm(r.get("_alipay_category") or r.get("_wechat_type"))
             child_name = _category_child(parent_name, note, _norm(r.get("日期")), source_cat)
 
-        category_id = _ensure_category(con, parent_name, child_name)
-        account_id = _ensure_account(con, r.get("账户"))
+        category_id = cached_category(parent_name, child_name)
+        account_id = cached_account(r.get("账户"))
 
         reimburse_amount = _to_cents(r.get("报销金额"))
         import_reimb = bool(reimburse_amount or _norm(r.get("报销账户")))
@@ -767,7 +913,7 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
             skipped += 1
             continue
         when = date.fromisoformat(occurred[:10])
-        account_id = _ensure_account(con, r.get("账户"))
+        account_id = cached_account(r.get("账户"))
         party = _norm(r.get("_refund_party"))
         item = _norm(r.get("_refund_item"))
         seed = r.get("_key") or f"refund|{occurred}|{amount}|{party}|{item}"
@@ -777,6 +923,10 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
             continue
 
         tokens = re.findall(r"[A-Za-z0-9]{6,}", item)
+        core_item = _refund_core_item(item)
+        # Strip store branch suffix like "(朝阳店)" / "（示例店）" for core shop matching
+        core_base = re.sub(r"[（(][^）)]*[）)]", "", core_item).strip()
+        is_agg = party in AGGREGATOR_PARTIES
         candidates = con.execute(
             """SELECT id, amount_cents, refund_cents, note, occurred_at
                FROM entries
@@ -789,12 +939,24 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
         best, best_score = None, 0
         for c in candidates:
             note = c["note"] or ""
+            remaining = c["amount_cents"] - c["refund_cents"]
+            has_token = bool(tokens) and any(tok in note for tok in tokens)
+            has_item = (
+                (len(core_item) >= 2 and core_item in note)
+                or (len(core_base) >= 3 and core_base in note)
+            )
+            # Never cannibalize a smaller unrelated order (prevents 20.68 refund eating 19.78 order -> 0.90 ghost!)
+            if remaining < amount and not has_token:
+                continue
             score = 0
-            if party and party in note:
-                score += 3
-            if any(tok in note for tok in tokens):
+            if has_token:
+                score += 6
+            if has_item:
                 score += 5
-            if c["amount_cents"] - c["refund_cents"] == amount:
+            if party and party in note:
+                # Aggregator platform names like "美团" alone must NEVER reach the match threshold (>=3)!
+                score += 1 if is_agg else 3
+            if remaining == amount:
                 score += 2
             if score > best_score:
                 best, best_score = c, score
@@ -865,14 +1027,17 @@ def import_rows(con, rows: list[dict], mode: str = "merge",
 
 
 def guess_export_files() -> list[str]:
-    """Recently modified exports, for the UI's quick-pick list."""
+    """Recently modified exports in ~/Downloads, for the UI's quick-pick list."""
     candidates: list[Path] = []
-    for folder in (Path.home() / "Downloads", Path.home() / "Desktop"):
-        if folder.is_dir():
+    folder = Path.home() / "Downloads"
+    if folder.is_dir():
+        try:
             candidates += list(folder.glob("账单_*.xlsx"))
             candidates += list(folder.glob("账单_*.csv"))
             candidates += list(folder.glob("支付宝交易明细*.csv"))
             candidates += list(folder.glob("微信支付账单*.csv"))
             candidates += list(folder.glob("微信支付账单*.xlsx"))
+        except PermissionError:
+            pass
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return [str(p) for p in candidates[:6]]

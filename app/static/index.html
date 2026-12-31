@@ -4,13 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>糊涂账</title>
+<script>
+if (location.search.indexOf('desktop=1') !== -1 || navigator.userAgent.indexOf('pywebview') !== -1) {
+  document.documentElement.classList.add('is-desktop');
+}
+</script>
 <link rel="icon" type="image/png" href="/static/icon-128.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="brand">
+    <div class="sidebar-drag app-drag-region" aria-hidden="true"></div>
+    <div class="brand app-drag-region">
       <img class="brand-mark" src="/static/icon-128.png" alt="糊涂账">
       <div class="brand-text">
         <strong>糊涂账</strong>
@@ -18,31 +24,32 @@
       </div>
     </div>
     <nav class="nav" id="nav">
-      <a href="#/overview" data-view="overview">
+      <div class="nav-pill" id="nav-pill" aria-hidden="true"></div>
+      <a href="#/overview" data-view="overview" title="概览 (⌘1)">
         <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
         概览
       </a>
-      <a href="#/stats" data-view="stats">
+      <a href="#/stats" data-view="stats" title="统计 (⌘2)">
         <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/></svg>
         统计
       </a>
-      <a href="#/ledger" data-view="ledger">
+      <a href="#/ledger" data-view="ledger" title="流水 (⌘3)">
         <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1.5"/><circle cx="3.5" cy="12" r="1.5"/><circle cx="3.5" cy="18" r="1.5"/></svg>
         流水
       </a>
-      <a href="#/assets" data-view="assets">
+      <a href="#/assets" data-view="assets" title="资产 (⌘4)">
         <svg viewBox="0 0 24 24"><path d="M3 8h18v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8z"/><path d="M3 8V6a2 2 0 0 1 2-2h12l2 4"/><circle cx="16.5" cy="14" r="1.5"/></svg>
         资产
       </a>
-      <a href="#/budget" data-view="budget">
+      <a href="#/budget" data-view="budget" title="预算 (⌘5)">
         <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9V3z"/><path d="M15 3.6A9 9 0 0 1 20.4 9H15V3.6z"/></svg>
         预算
       </a>
-      <a href="#/import" data-view="import">
+      <a href="#/import" data-view="import" title="导入 (⌘6)">
         <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         导入
       </a>
-      <a href="#/settings" data-view="settings">
+      <a href="#/settings" data-view="settings" title="设置 (⌘7)">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>
         设置
       </a>
@@ -57,18 +64,19 @@
   </aside>
 
   <main class="main">
-    <header class="topbar">
+    <header class="topbar app-drag-region">
       <div class="month-nav" id="month-nav">
-        <button class="icon-btn" id="month-prev" title="上个月">‹</button>
+        <button class="icon-btn" id="month-prev" title="上个月 (Alt+←)">‹</button>
         <button class="month-label" id="month-label">—</button>
-        <button class="icon-btn" id="month-next" title="下个月">›</button>
+        <button class="icon-btn" id="month-next" title="下个月 (Alt+→)">›</button>
       </div>
       <div class="top-right">
         <div class="search-wrap" id="search-wrap">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <input id="global-search" type="search" placeholder="搜索备注 / 项目" autocomplete="off">
+          <button type="button" class="kbd-btn" id="btn-cmdk" title="命令面板 (⌘K)">⌘K</button>
         </div>
-        <button class="btn primary" id="btn-add">
+        <button class="btn primary" id="btn-add" title="记一笔 (⌘N)">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           记一笔
         </button>
@@ -87,9 +95,12 @@
   </main>
 </div>
 
+<div id="inspector-root"></div>
+<div id="drawer-root"></div>
 <div id="modal-root"></div>
+<div id="cmdk-root"></div>
 <div id="dialog-root"></div>
 <div id="toast" class="toast"></div>
-<script src="/static/app.js"></script>
+<script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

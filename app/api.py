@@ -31,11 +31,15 @@ TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$")
 # --------------------------------------------------------------------------- db dep
 
 def get_con():
-    con = db.connect()
+    con, gen = db.acquire_connection()
+    before = con.total_changes
     try:
         yield con
     finally:
-        con.close()
+        changed = con.total_changes != before
+        db.release_connection(con, gen)
+        if changed:
+            db.bump_data_version()
 
 
 # --------------------------------------------------------------------------- helpers
@@ -163,6 +167,12 @@ class IdsBody(BaseModel):
     ids: list[int]
 
 
+class DeleteRangeBody(BaseModel):
+    date_from: str
+    date_to: str
+    dry_run: bool = False
+
+
 class ApplyRulesBody(BaseModel):
     dry_run: bool = False
 
@@ -254,19 +264,40 @@ def meta(con=Depends(get_con)):
     projects = [r[0] for r in con.execute(
         "SELECT DISTINCT project FROM entries WHERE project != '' ORDER BY 1"
     )]
-    months = [r[0] for r in con.execute(
-        "SELECT DISTINCT substr(occurred_at, 1, 7) AS m FROM entries ORDER BY m DESC"
-    )]
-    counts = con.execute("SELECT COUNT(*) AS entries FROM entries").fetchone()
+    ms_rows = con.execute(
+        "SELECT month, entry_count FROM monthly_summary WHERE entry_count > 0 ORDER BY month DESC"
+    ).fetchall()
+    months = [r["month"] for r in ms_rows]
+    entry_count = sum(r["entry_count"] for r in ms_rows)
     return {
         "categories": cats,
         "accounts": accs,
         "projects": projects,
         "months": months,
-        "entry_count": counts["entries"],
+        "entry_count": entry_count,
         "today": date.today().isoformat(),
         "account_kinds": db.ACCOUNT_KIND_LABEL,
         "rules": rules.load(con),
+        "data_version": db.get_data_version(),
+    }
+
+
+@router.get("/bootstrap")
+def bootstrap(month: str = Query(default=""), con=Depends(get_con)):
+    """Single round-trip cold-boot payload: meta + overview + budget."""
+    m = meta(con=con)
+    target = month
+    if not target:
+        cur_m = date.today().strftime("%Y-%m")
+        target = cur_m if (not m["months"] or cur_m in m["months"]) else m["months"][0]
+    ov = overview(month=target, con=con)
+    bg = get_budget(month=target, con=con)
+    return {
+        "month": target,
+        "meta": m,
+        "overview": ov,
+        "budget": bg,
+        "data_version": db.get_data_version(),
     }
 
 
@@ -278,36 +309,25 @@ def overview(month: str = Query(default=""), con=Depends(get_con)):
     month = month or today.strftime("%Y-%m")
     start, end = parse_month(month)
     prev = shift_month(month, -1)
-    pstart, pend = parse_month(prev)
 
-    def totals(a: str, b: str):
-        return con.execute(
-            """SELECT
-                 COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                              AND exclude_daily=0 AND exclude_budget=0 THEN amount_cents END), 0) AS personal,
-                 COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                              AND exclude_daily=0 AND exclude_budget=1 THEN amount_cents END), 0) AS nobudget,
-                 COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                              AND exclude_daily=1 THEN amount_cents END), 0) AS fixed,
-                 COALESCE(SUM(CASE WHEN kind='expense' AND usage='work' AND exclude_stats=0
-                              THEN amount_cents END), 0) AS work,
-                 COALESCE(SUM(CASE WHEN kind='income' AND exclude_stats=0
-                              THEN amount_cents END), 0) AS income,
-                 COALESCE(SUM(CASE WHEN kind='expense' AND exclude_stats=0
-                              THEN amount_cents END), 0) AS expense,
-                 COUNT(CASE WHEN kind='expense' AND usage='work' AND exclude_stats=0 THEN 1 END) AS work_n,
-                 COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                            AND exclude_daily=0 AND exclude_budget=0 THEN 1 END) AS personal_n,
-                 COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                            AND exclude_daily=0 AND exclude_budget=1 THEN 1 END) AS nobudget_n,
-                 COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
-                            AND exclude_daily=1 THEN 1 END) AS fixed_n
-               FROM entries WHERE occurred_at >= ? AND occurred_at < ?""",
-            (a, b),
-        ).fetchone()
+    trend_end = today.strftime("%Y-%m")
+    trend_start = shift_month(trend_end, -11)
 
-    cur = totals(start, end)
-    old = totals(pstart, pend)
+    # Single O(1) lookup against materialized monthly_summary covers cur, prev, and 12m trend!
+    ms_rows = con.execute(
+        """SELECT month, personal_cents, personal_count, nobudget_cents, nobudget_count,
+                  fixed_cents, fixed_count, work_cents, work_count, income_cents, expense_cents
+           FROM monthly_summary
+           WHERE month IN (?, ?) OR (month >= ? AND month <= ?)""",
+        (month, prev, trend_start, trend_end),
+    ).fetchall()
+    by_month = {r["month"]: r for r in ms_rows}
+
+    def _mget(m_key: str, col: str) -> int:
+        r = by_month.get(m_key)
+        return r[col] if r else 0
+
+    personal_cents = _mget(month, "personal_cents")
 
     cats = [dict(r) for r in con.execute(
         """SELECT p.id, p.name, p.icon, p.color,
@@ -323,34 +343,16 @@ def overview(month: str = Query(default=""), con=Depends(get_con)):
         (start, end),
     )]
 
-    trend_end = today.strftime("%Y-%m")
-    trend_start = shift_month(trend_end, -11) + "-01"
-    trend_next = shift_month(trend_end, 1) + "-01"
-    rows = con.execute(
-        """SELECT substr(occurred_at, 1, 7) AS m,
-                  SUM(CASE WHEN usage='personal' AND exclude_daily=0 AND exclude_budget=0
-                           THEN amount_cents ELSE 0 END) AS personal,
-                  SUM(CASE WHEN usage='personal' AND exclude_daily=0 AND exclude_budget=1
-                           THEN amount_cents ELSE 0 END) AS nobudget,
-                  SUM(CASE WHEN usage='personal' AND exclude_daily=1 THEN amount_cents ELSE 0 END) AS fixed,
-                  SUM(CASE WHEN usage='work' THEN amount_cents ELSE 0 END) AS work
-           FROM entries
-           WHERE kind='expense' AND exclude_stats=0
-             AND occurred_at >= ? AND occurred_at < ?
-           GROUP BY m""",
-        (trend_start, trend_next),
-    ).fetchall()
-    by_month = {r["m"]: r for r in rows}
     trend = []
-    m = trend_start[:7]
+    m = trend_start
     for _ in range(12):
         r = by_month.get(m)
         trend.append({
             "month": m,
-            "personal_cents": r["personal"] if r else 0,
-            "nobudget_cents": r["nobudget"] if r else 0,
-            "fixed_cents": r["fixed"] if r else 0,
-            "work_cents": r["work"] if r else 0,
+            "personal_cents": r["personal_cents"] if r else 0,
+            "nobudget_cents": r["nobudget_cents"] if r else 0,
+            "fixed_cents": r["fixed_cents"] if r else 0,
+            "work_cents": r["work_cents"] if r else 0,
         })
         m = shift_month(m, 1)
 
@@ -365,40 +367,30 @@ def overview(month: str = Query(default=""), con=Depends(get_con)):
         (start, end),
     )]
 
-    daily = [dict(r) for r in con.execute(
-        """SELECT substr(occurred_at, 1, 10) AS d,
-                  SUM(CASE WHEN usage='personal' AND exclude_daily=0 THEN amount_cents ELSE 0 END) AS personal,
-                  SUM(CASE WHEN usage='work' THEN amount_cents ELSE 0 END) AS work
-           FROM entries
-           WHERE kind='expense' AND exclude_stats=0 AND occurred_at >= ? AND occurred_at < ?
-           GROUP BY d ORDER BY d""",
-        (start, end),
-    )]
-
     return {
         "month": month,
         "today": today.isoformat(),
-        "personal_cents": cur["personal"],
-        "personal_count": cur["personal_n"],
-        "nobudget_cents": cur["nobudget"],
-        "nobudget_count": cur["nobudget_n"],
-        "fixed_cents": cur["fixed"],
-        "fixed_count": cur["fixed_n"],
-        "work_cents": cur["work"],
-        "work_count": cur["work_n"],
-        "income_cents": cur["income"],
-        "expense_cents": cur["expense"],
-        "prev_personal_cents": old["personal"],
-        "prev_work_cents": old["work"],
-        "prev_income_cents": old["income"],
+        "personal_cents": personal_cents,
+        "personal_count": _mget(month, "personal_count"),
+        "nobudget_cents": _mget(month, "nobudget_cents"),
+        "nobudget_count": _mget(month, "nobudget_count"),
+        "fixed_cents": _mget(month, "fixed_cents"),
+        "fixed_count": _mget(month, "fixed_count"),
+        "work_cents": _mget(month, "work_cents"),
+        "work_count": _mget(month, "work_count"),
+        "income_cents": _mget(month, "income_cents"),
+        "expense_cents": _mget(month, "expense_cents"),
+        "prev_personal_cents": _mget(prev, "personal_cents"),
+        "prev_work_cents": _mget(prev, "work_cents"),
+        "prev_income_cents": _mget(prev, "income_cents"),
         "categories": [
             {"id": c["id"], "name": c["name"], "icon": c["icon"], "color": c["color"],
              "amount_cents": c["amount_cents"],
-             "share": round(c["amount_cents"] / cur["personal"], 4) if cur["personal"] else 0}
+             "share": round(c["amount_cents"] / personal_cents, 4) if personal_cents else 0}
             for c in cats
         ],
         "trend": trend,
-        "daily": daily,
+        "daily": [],
         "recent": recent,
         "work_recent": work_recent,
     }
@@ -414,20 +406,25 @@ def list_entries(
     usage: str = "",
     status: str = "",
     kind: str = "",
+    scope: str = "",
     category_id: Optional[int] = None,
     exact_category: bool = False,
+    uncategorized: bool = False,
     account_id: Optional[int] = None,
     q: str = "",
     limit: int = Query(default=100, le=500),
     offset: int = 0,
+    before_occurred_at: str = "",
+    before_id: Optional[int] = None,
+    include_summary: bool = True,
     con=Depends(get_con),
 ):
     where, params = ["1=1"], []
+    need_cat_join = False
     if month and month != "all":
-        if not MONTH_RE.match(month):
-            raise HTTPException(422, "月份格式应为 YYYY-MM")
-        where.append("substr(e.occurred_at,1,7) = ?")
-        params.append(month)
+        m_start, m_end = parse_month(month)
+        where.append("e.occurred_at >= ? AND e.occurred_at < ?")
+        params += [m_start, m_end]
     if date_from:
         where.append("e.occurred_at >= ?")
         params.append(date_from)
@@ -440,11 +437,14 @@ def list_entries(
     if account_id:
         where.append("e.account_id = ?")
         params.append(account_id)
-    if category_id:
+    if uncategorized:
+        where.append("e.category_id IS NULL")
+    elif category_id:
         if exact_category:
             where.append("e.category_id = ?")
             params.append(category_id)
         else:
+            need_cat_join = True
             where.append("(e.category_id = ? OR c.parent_id = ?)")
             params += [category_id, category_id]
     if q:
@@ -457,33 +457,72 @@ def list_entries(
         where.append("e.usage = 'work' AND e.kind = 'expense'")
     elif status == "personal":
         where.append("e.usage='personal'")
+    if scope == "budget":
+        where.append(
+            "e.kind = 'expense' AND e.usage = 'personal' AND e.exclude_budget = 0 AND e.exclude_daily = 0"
+        )
+    elif scope == "stats_all":
+        where.append("e.exclude_stats = 0")
+    elif scope == "stats_personal":
+        where.append(
+            "e.exclude_stats = 0 AND e.usage = 'personal' AND e.exclude_daily = 0 AND e.exclude_budget = 0"
+        )
+    elif scope == "stats_nobudget":
+        where.append(
+            "e.exclude_stats = 0 AND e.usage = 'personal' AND e.exclude_daily = 0 AND e.exclude_budget = 1"
+        )
+    elif scope == "stats_work":
+        where.append("e.exclude_stats = 0 AND e.usage = 'work'")
+    elif scope == "meals":
+        where.append("e.kind = 'expense' AND e.usage = 'personal' AND e.exclude_stats = 0")
 
     w = " AND ".join(where)
-    total = con.execute(
-        f"""SELECT COUNT(*) FROM entries e
-            LEFT JOIN categories c ON c.id = e.category_id
-            WHERE {w}""",
-        params,
-    ).fetchone()[0]
-    rows = con.execute(
-        ENTRY_SQL + f" WHERE {w} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?",
-        params + [limit, offset],
-    ).fetchall()
 
-    sums = con.execute(
-        f"""SELECT COALESCE(SUM(CASE WHEN e.kind='expense' THEN e.amount_cents END),0) AS expense,
-                   COALESCE(SUM(CASE WHEN e.kind='income' THEN e.amount_cents END),0) AS income
-            FROM entries e
-            LEFT JOIN categories c ON c.id = e.category_id
-            WHERE {w}""",
-        params,
-    ).fetchone()
+    if include_summary:
+        cat_join = "LEFT JOIN categories c ON c.id = e.category_id" if need_cat_join else ""
+        sums = con.execute(
+            f"""SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN e.kind='expense' THEN e.amount_cents END), 0) AS expense,
+                       COALESCE(SUM(CASE WHEN e.kind='income' THEN e.amount_cents END), 0) AS income
+                FROM entries e {cat_join}
+                WHERE {w}""",
+            params,
+        ).fetchone()
+        total = sums["total"]
+        expense_cents = sums["expense"]
+        income_cents = sums["income"]
+    else:
+        total = -1
+        expense_cents = 0
+        income_cents = 0
 
+    page_where = list(where)
+    page_params = list(params)
+    if before_occurred_at and before_id is not None:
+        page_where.append("(e.occurred_at < ? OR (e.occurred_at = ? AND e.id < ?))")
+        page_params += [before_occurred_at, before_occurred_at, before_id]
+        rows = con.execute(
+            ENTRY_SQL + f" WHERE {' AND '.join(page_where)} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?",
+            page_params + [limit],
+        ).fetchall()
+    else:
+        rows = con.execute(
+            ENTRY_SQL + f" WHERE {w} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+
+    items = [entry_dict(r) for r in rows]
+    next_cursor = (
+        {"before_occurred_at": items[-1]["occurred_at"], "before_id": items[-1]["id"]}
+        if items and len(items) == limit
+        else None
+    )
     return {
-        "items": [entry_dict(r) for r in rows],
+        "items": items,
         "total": total,
-        "expense_cents": sums["expense"],
-        "income_cents": sums["income"],
+        "expense_cents": expense_cents,
+        "income_cents": income_cents,
+        "next_cursor": next_cursor,
     }
 
 
@@ -681,15 +720,139 @@ def bulk_delete(body: IdsBody, con=Depends(get_con)):
     return {"deleted": cur.rowcount}
 
 
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@router.post("/entries/delete-range")
+def delete_entries_range(body: DeleteRangeBody, con=Depends(get_con)):
+    """Preview (dry_run=True) or delete all entries within an inclusive [date_from, date_to] range.
+
+    Safety guard: if deleting this range empties one or more import_batches completely
+    (0 remaining entries outside the range), any cross-range import_refunds created by
+    those emptied batches are automatically rolled back and the empty batches are cleaned up.
+    """
+    if not DATE_RE.match(body.date_from or "") or not DATE_RE.match(body.date_to or ""):
+        raise HTTPException(422, "日期格式应为 YYYY-MM-DD")
+    if body.date_from > body.date_to:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+
+    end_bound = body.date_to + " 99"
+    stats = con.execute(
+        """SELECT COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents END), 0) AS expense,
+                  COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents END), 0) AS income
+           FROM entries
+           WHERE occurred_at >= ? AND occurred_at < ?""",
+        (body.date_from, end_bound),
+    ).fetchone()
+    count = stats["total"]
+
+    # Detect import batches that will be completely emptied by this deletion
+    batch_rows = con.execute(
+        """SELECT DISTINCT import_batch
+           FROM entries
+           WHERE occurred_at >= ? AND occurred_at < ?
+             AND import_batch IS NOT NULL AND import_batch != ''""",
+        (body.date_from, end_bound),
+    ).fetchall()
+    emptied_batches: list[str] = []
+    for br in batch_rows:
+        bid = br["import_batch"]
+        outside = con.execute(
+            """SELECT COUNT(*) FROM entries
+               WHERE import_batch = ? AND (occurred_at < ? OR occurred_at >= ?)""",
+            (bid, body.date_from, end_bound),
+        ).fetchone()[0]
+        if outside == 0:
+            emptied_batches.append(bid)
+
+    cross_refunds = []
+    if emptied_batches:
+        ph = ",".join("?" * len(emptied_batches))
+        cross_refunds = con.execute(
+            f"""SELECT ir.id, ir.batch_id, ir.entry_id, ir.amount_cents, ir.old_note
+                FROM import_refunds ir
+                JOIN entries e ON e.id = ir.entry_id
+                WHERE ir.batch_id IN ({ph})
+                  AND (e.occurred_at < ? OR e.occurred_at >= ?)""",
+            emptied_batches + [body.date_from, end_bound],
+        ).fetchall()
+
+    restored_refunds = len(cross_refunds)
+    restored_cents = sum(r["amount_cents"] for r in cross_refunds)
+    cleaned_batches = len(emptied_batches)
+
+    if body.dry_run or count == 0:
+        return {
+            "count": count,
+            "deleted": 0,
+            "expense_cents": stats["expense"],
+            "income_cents": stats["income"],
+            "restored_refunds": restored_refunds,
+            "restored_cents": restored_cents,
+            "cleaned_batches": cleaned_batches,
+            "date_from": body.date_from,
+            "date_to": body.date_to,
+        }
+
+    now = db.now_iso()
+    for log in cross_refunds:
+        con.execute(
+            """UPDATE entries SET amount_cents=amount_cents+?,
+                  refund_cents=CASE WHEN refund_cents >= ? THEN refund_cents-? ELSE 0 END,
+                  note=?, updated_at=? WHERE id=?""",
+            (log["amount_cents"], log["amount_cents"], log["amount_cents"],
+             log["old_note"], now, log["entry_id"]),
+        )
+    if emptied_batches:
+        ph = ",".join("?" * len(emptied_batches))
+        con.execute(f"DELETE FROM import_refunds WHERE batch_id IN ({ph})", emptied_batches)
+    con.execute(
+        """DELETE FROM import_refunds
+           WHERE entry_id IN (
+               SELECT id FROM entries WHERE occurred_at >= ? AND occurred_at < ?
+           )""",
+        (body.date_from, end_bound),
+    )
+    cur = con.execute(
+        "DELETE FROM entries WHERE occurred_at >= ? AND occurred_at < ?",
+        (body.date_from, end_bound),
+    )
+    if emptied_batches:
+        ph = ",".join("?" * len(emptied_batches))
+        con.execute(f"DELETE FROM import_batches WHERE id IN ({ph})", emptied_batches)
+    con.commit()
+    return {
+        "count": count,
+        "deleted": cur.rowcount,
+        "expense_cents": stats["expense"],
+        "income_cents": stats["income"],
+        "restored_refunds": restored_refunds,
+        "restored_cents": restored_cents,
+        "cleaned_batches": cleaned_batches,
+        "date_from": body.date_from,
+        "date_to": body.date_to,
+    }
+
+
 # --------------------------------------------------------------------------- categories & accounts
 
 @router.get("/categories")
 def list_categories(con=Depends(get_con)):
     rows = con.execute(
-        """SELECT c.*, COUNT(e.id) AS used
-           FROM categories c LEFT JOIN entries e
-             ON e.category_id = c.id OR e.category_id IN (SELECT id FROM categories WHERE parent_id = c.id)
-           GROUP BY c.id ORDER BY c.sort, c.id"""
+        """WITH direct AS (
+               SELECT category_id, COUNT(*) AS n FROM entries GROUP BY category_id
+           )
+           SELECT c.*,
+                  COALESCE(d.n, 0) + COALESCE((
+                      SELECT SUM(d2.n)
+                      FROM categories ch
+                      JOIN direct d2 ON d2.category_id = ch.id
+                      WHERE ch.parent_id = c.id
+                  ), 0) AS used
+           FROM categories c
+           LEFT JOIN direct d ON d.category_id = c.id
+           ORDER BY c.sort, c.id"""
     ).fetchall()
     return {"items": [dict(r) for r in rows]}
 
@@ -740,6 +903,11 @@ def delete_category(cat_id: int, con=Depends(get_con)):
 
 
 def _flow_map(con, as_of: str = "9999-12-31"):
+    if as_of == "9999-12-31":
+        return {
+            r["account_id"]: r["flow_cents"]
+            for r in con.execute("SELECT account_id, flow_cents FROM account_rollups")
+        }
     flows: dict[int, int] = {}
     for r in con.execute(
         """SELECT account_id AS id,
@@ -766,6 +934,15 @@ def _flow_map(con, as_of: str = "9999-12-31"):
 
 
 def _balance_map(con, as_of: str = "9999-12-31") -> dict[int, int]:
+    if as_of == "9999-12-31":
+        return {
+            r["id"]: r["opening_cents"] + r["flow_cents"]
+            for r in con.execute(
+                """SELECT a.id, a.opening_cents, COALESCE(r.flow_cents, 0) AS flow_cents
+                   FROM accounts a
+                   LEFT JOIN account_rollups r ON r.account_id = a.id"""
+            )
+        }
     flows = _flow_map(con, as_of)
     out = {}
     for a in con.execute("SELECT id, opening_cents FROM accounts"):
@@ -791,12 +968,15 @@ def _account_item(r, balance_cents: int) -> dict:
 
 @router.get("/accounts")
 def list_accounts(con=Depends(get_con)):
-    balances = _balance_map(con)
     rows = con.execute(
-        """SELECT a.*, (SELECT COUNT(*) FROM entries e WHERE e.account_id = a.id) AS used
-           FROM accounts a ORDER BY a.sort, a.id"""
+        """SELECT a.*,
+                  COALESCE(r.flow_cents, 0) AS flow_cents,
+                  COALESCE(r.entry_count, 0) AS used
+           FROM accounts a
+           LEFT JOIN account_rollups r ON r.account_id = a.id
+           ORDER BY a.sort, a.id"""
     ).fetchall()
-    return {"items": [_account_item(r, balances.get(r["id"], 0)) for r in rows]}
+    return {"items": [_account_item(r, r["opening_cents"] + r["flow_cents"]) for r in rows]}
 
 
 @router.get("/accounts/{acc_id}/detail")
@@ -804,22 +984,23 @@ def account_detail(acc_id: int, con=Depends(get_con)):
     row = con.execute("SELECT * FROM accounts WHERE id=?", (acc_id,)).fetchone()
     if not row:
         raise HTTPException(404, "账户不存在")
-    balance = _balance_map(con).get(acc_id, 0)
-    income = con.execute(
-        "SELECT COALESCE(SUM(amount_cents),0) FROM entries WHERE account_id=? AND kind='income'",
+    estats = con.execute(
+        """SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents END), 0) AS income,
+                  COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents END), 0) AS expense,
+                  COUNT(*) AS used
+           FROM entries WHERE account_id = ?""",
         (acc_id,),
-    ).fetchone()[0]
-    expense = con.execute(
-        "SELECT COALESCE(SUM(amount_cents),0) FROM entries WHERE account_id=? AND kind='expense'",
-        (acc_id,),
-    ).fetchone()[0]
+    ).fetchone()
     transfer_in = con.execute(
         "SELECT COALESCE(SUM(amount_cents),0) FROM transfers WHERE to_account_id=?", (acc_id,)
     ).fetchone()[0]
     transfer_out = con.execute(
         "SELECT COALESCE(SUM(amount_cents),0) FROM transfers WHERE from_account_id=?", (acc_id,)
     ).fetchone()[0]
-    used = con.execute("SELECT COUNT(*) FROM entries WHERE account_id=?", (acc_id,)).fetchone()[0]
+    income = estats["income"]
+    expense = estats["expense"]
+    used = estats["used"]
+    balance = row["opening_cents"] + income - expense + transfer_in - transfer_out
     return {
         "account": _account_item(dict(row) | {"used": used}, balance),
         "opening_cents": row["opening_cents"],
@@ -876,12 +1057,15 @@ def patch_account(acc_id: int, body: AccountPatch, con=Depends(get_con)):
         params.append(acc_id)
         con.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id = ?", params)
         con.commit()
-    balances = _balance_map(con)
     row = con.execute(
-        """SELECT a.*, (SELECT COUNT(*) FROM entries e WHERE e.account_id = a.id) AS used
-           FROM accounts a WHERE a.id = ?""", (acc_id,)
+        """SELECT a.*,
+                  COALESCE(r.flow_cents, 0) AS flow_cents,
+                  COALESCE(r.entry_count, 0) AS used
+           FROM accounts a
+           LEFT JOIN account_rollups r ON r.account_id = a.id
+           WHERE a.id = ?""", (acc_id,)
     ).fetchone()
-    return _account_item(row, balances.get(acc_id, 0))
+    return _account_item(row, row["opening_cents"] + row["flow_cents"])
 
 
 @router.delete("/accounts/{acc_id}")
@@ -908,10 +1092,9 @@ def delete_account(acc_id: int, con=Depends(get_con)):
 def list_transfers(month: str = "", limit: int = Query(default=50, le=200), con=Depends(get_con)):
     where, params = ["1=1"], []
     if month and month != "all":
-        if not MONTH_RE.match(month):
-            raise HTTPException(422, "月份格式应为 YYYY-MM")
-        where.append("substr(t.date,1,7) = ?")
-        params.append(month)
+        m_start, m_end = parse_month(month)
+        where.append("t.date >= ? AND t.date < ?")
+        params += [m_start, m_end]
     rows = con.execute(
         f"""SELECT t.*, fa.name AS from_name, ta.name AS to_name
             FROM transfers t
@@ -964,14 +1147,18 @@ def delete_transfer(transfer_id: int, con=Depends(get_con)):
 
 @router.get("/networth")
 def networth(con=Depends(get_con)):
-    balances = _balance_map(con)
     accounts = []
     rows = con.execute(
-        """SELECT a.*, (SELECT COUNT(*) FROM entries e WHERE e.account_id = a.id) AS used
-           FROM accounts a WHERE a.archived = 0 ORDER BY a.sort, a.id"""
+        """SELECT a.*,
+                  COALESCE(r.flow_cents, 0) AS flow_cents,
+                  COALESCE(r.entry_count, 0) AS used
+           FROM accounts a
+           LEFT JOIN account_rollups r ON r.account_id = a.id
+           WHERE a.archived = 0
+           ORDER BY a.sort, a.id"""
     )
     for r in rows:
-        accounts.append(_account_item(r, balances.get(r["id"], 0)))
+        accounts.append(_account_item(r, r["opening_cents"] + r["flow_cents"]))
 
     assets = sum(a["balance_cents"] for a in accounts if a["type"] != "liability")
     debt = sum(-a["balance_cents"] for a in accounts if a["type"] == "liability")
@@ -985,15 +1172,13 @@ def networth(con=Depends(get_con)):
         m = shift_month(m, -1)[:7]
     months.reverse()
 
-    start = months[0] + "-01"
     flows = {
-        r["m"]: r
+        r["month"]: r
         for r in con.execute(
-            """SELECT substr(occurred_at, 1, 7) AS m,
-                      SUM(CASE WHEN kind='income' AND exclude_stats=0 THEN amount_cents ELSE 0 END) AS income,
-                      SUM(CASE WHEN kind='expense' AND exclude_stats=0 THEN amount_cents ELSE 0 END) AS expense
-               FROM entries WHERE occurred_at >= ? GROUP BY m""",
-            (start,),
+            """SELECT month, income_cents AS income, expense_cents AS expense
+               FROM monthly_summary
+               WHERE month >= ? AND month <= ?""",
+            (months[0], months[-1]),
         )
     }
     trend = []
@@ -1025,32 +1210,40 @@ def _month_bounds(month: str) -> tuple[str, str]:
     if month and month != "all":
         return parse_month(month)
     start = date.today().strftime("%Y-%m-01")
-    return start, shift_month(start[:7], 1)
+    return start, shift_month(start[:7], 1) + "-01"
 
 
 @router.get("/budget")
 def get_budget(month: str = "", con=Depends(get_con)):
     start, end = _month_bounds(month)
+    today = date.today()
+    month_key = start[:7]
+    current_key = today.strftime("%Y-%m")
+    y, m = int(month_key[:4]), int(month_key[5:7])
+    days_in_month = monthrange(y, m)[1]
+    is_current = month_key == current_key
+    is_future = month_key > current_key
+    today_start = today.isoformat()
+    today_end = (today + timedelta(days=1)).isoformat()
+
+    # Single-pass range query covering per-category spend, total spend (incl. uncategorized), and today spend!
     rows = con.execute(
         """SELECT p.id AS category_id, p.name, p.icon, p.color,
-                  COALESCE(SUM(e.amount_cents), 0) AS spent_cents
+                  COALESCE(SUM(e.amount_cents), 0) AS spent_cents,
+                  COALESCE(SUM(CASE WHEN e.occurred_at >= ? AND e.occurred_at < ?
+                                    THEN e.amount_cents ELSE 0 END), 0) AS today_cents
            FROM entries e
-           JOIN categories c ON c.id = e.category_id
-           JOIN categories p ON p.id = COALESCE(c.parent_id, c.id)
+           LEFT JOIN categories c ON c.id = e.category_id
+           LEFT JOIN categories p ON p.id = COALESCE(c.parent_id, c.id)
            WHERE e.kind = 'expense' AND e.usage = 'personal' AND e.exclude_budget = 0
              AND e.exclude_daily = 0
              AND e.occurred_at >= ? AND e.occurred_at < ?
            GROUP BY p.id""",
-        (start, end),
+        (today_start, today_end, start, end),
     ).fetchall()
-    spent_by_cat = {r["category_id"]: r["spent_cents"] for r in rows}
-    total_spent = con.execute(
-        """SELECT COALESCE(SUM(amount_cents), 0) AS s FROM entries e
-           WHERE e.kind = 'expense' AND e.usage = 'personal' AND e.exclude_budget = 0
-             AND e.exclude_daily = 0
-             AND e.occurred_at >= ? AND e.occurred_at < ?""",
-        (start, end),
-    ).fetchone()["s"]
+    spent_by_cat = {r["category_id"]: r["spent_cents"] for r in rows if r["category_id"] is not None}
+    total_spent = sum(r["spent_cents"] for r in rows)
+    today_spent = sum(r["today_cents"] for r in rows) if is_current else 0
 
     budgets = con.execute(
         """SELECT b.*, p.name, p.icon, p.color
@@ -1075,26 +1268,10 @@ def get_budget(month: str = "", con=Depends(get_con)):
         })
     items.sort(key=lambda x: x["pct"], reverse=True)
 
-    today = date.today()
-    month_key = start[:7]
-    current_key = today.strftime("%Y-%m")
-    y, m = int(month_key[:4]), int(month_key[5:7])
-    days_in_month = monthrange(y, m)[1]
-    is_current = month_key == current_key
-    is_future = month_key > current_key
     elapsed = today.day if is_current else (0 if is_future else days_in_month)
     remaining_days = (days_in_month - today.day + 1) if is_current else (days_in_month if is_future else 0)
     daily_budget = round(total_budget / days_in_month) if total_budget else 0
     daily_spent = round(total_spent / elapsed) if elapsed else 0
-    today_spent = 0
-    if is_current:
-        today_spent = con.execute(
-            """SELECT COALESCE(SUM(amount_cents), 0) AS s FROM entries e
-               WHERE e.kind = 'expense' AND e.usage = 'personal' AND e.exclude_budget = 0
-                 AND e.exclude_daily = 0
-                 AND e.occurred_at >= ? AND e.occurred_at < ?""",
-            (today.isoformat(), (today + timedelta(days=1)).isoformat()),
-        ).fetchone()["s"]
     remaining_cents = total_budget - total_spent
     remaining_daily = (
         round(remaining_cents / remaining_days)
@@ -1107,7 +1284,7 @@ def get_budget(month: str = "", con=Depends(get_con)):
     suggestions = [
         {"category_id": r["category_id"], "name": r["name"], "icon": r["icon"],
          "color": r["color"], "spent_cents": r["spent_cents"]}
-        for r in rows if r["category_id"] not in budgeted_ids
+        for r in rows if r["category_id"] is not None and r["category_id"] not in budgeted_ids
     ]
     suggestions.sort(key=lambda x: x["spent_cents"], reverse=True)
 
@@ -1346,21 +1523,32 @@ def backup_preview_path(body: PathPreviewBody):
 
 
 @router.post("/import/backup")
-async def import_backup(request: Request, con=Depends(get_con)):
+async def import_backup(request: Request):
     data = await request.body()
     if not data:
         raise HTTPException(422, "文件为空")
     tmp = _restore_temp(data)
     try:
-        counts = _inspect_backup(tmp)
+        _inspect_backup(tmp)
         saved = backup_db()
+        db.close_all_connections()
         src = sqlite3.connect(str(tmp))
+        dst = db.connect()
         try:
-            src.backup(con)
+            src.backup(dst)
+            dst.commit()
         finally:
+            dst.close()
             src.close()
-        con.commit()
         db.init_db()
+        # Always rebuild rollups after restoring a backup (which may be from an older schema or stale state).
+        con = db.connect()
+        try:
+            db.rebuild_rollups(con)
+            con.commit()
+        finally:
+            con.close()
+        db.bump_data_version()
         after = _inspect_backup(db.DB_PATH)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1382,11 +1570,13 @@ def _export_dir() -> Path:
 def _export_rows(scope: str, month: str, year: str, con):
     where, params = ["1=1"], []
     if scope == "month":
-        where.append("substr(e.occurred_at,1,7) = ?")
-        params.append(month)
+        m_start, m_end = parse_month(month)
+        where.append("e.occurred_at >= ? AND e.occurred_at < ?")
+        params += [m_start, m_end]
     elif scope == "year":
-        where.append("substr(e.occurred_at,1,4) = ?")
-        params.append(year)
+        y = int(year)
+        where.append("e.occurred_at >= ? AND e.occurred_at < ?")
+        params += [f"{y:04d}-01-01", f"{y + 1:04d}-01-01"]
     return con.execute(
         ENTRY_SQL + f" WHERE {' AND '.join(where)} ORDER BY e.occurred_at", params
     ).fetchall()
@@ -1616,7 +1806,9 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
                        COALESCE(SUM(CASE WHEN kind='expense' AND exclude_stats=0{extra}
                                     THEN amount_cents END), 0) AS expense,
                        COALESCE(SUM(CASE WHEN kind='income' AND exclude_stats=0{extra}
-                                    THEN amount_cents END), 0) AS income
+                                    THEN amount_cents END), 0) AS income,
+                       COUNT(CASE WHEN kind='expense' AND exclude_stats=0{extra} THEN 1 END) AS expense_n,
+                       COUNT(CASE WHEN kind='income' AND exclude_stats=0{extra} THEN 1 END) AS income_n
                 FROM entries WHERE occurred_at >= ? AND occurred_at < ?
                 GROUP BY k""",
             (start, end),
@@ -1634,8 +1826,6 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
         asset_dates = [f"{year}-{m:02d}-01" for m in range(1, 13)]
         if year == today.year:
             asset_dates = [d for d in asset_dates if d <= today.strftime("%Y-%m-%d")]
-        else:
-            asset_dates = asset_dates
     else:
         if not MONTH_RE.match(key or ""):
             key = today.strftime("%Y-%m")
@@ -1647,7 +1837,9 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
                        COALESCE(SUM(CASE WHEN kind='expense' AND exclude_stats=0{extra}
                                     THEN amount_cents END), 0) AS expense,
                        COALESCE(SUM(CASE WHEN kind='income' AND exclude_stats=0{extra}
-                                    THEN amount_cents END), 0) AS income
+                                    THEN amount_cents END), 0) AS income,
+                       COUNT(CASE WHEN kind='expense' AND exclude_stats=0{extra} THEN 1 END) AS expense_n,
+                       COUNT(CASE WHEN kind='income' AND exclude_stats=0{extra} THEN 1 END) AS income_n
                 FROM entries WHERE occurred_at >= ? AND occurred_at < ?
                 GROUP BY k""",
             (start, end),
@@ -1671,7 +1863,12 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
             asset_dates.append(cur.isoformat())
             cur += timedelta(days=1)
 
-    totals = _period_totals(con, start, end, scope)
+    totals = {
+        "expense": sum(r["expense"] for r in series_rows),
+        "income": sum(r["income"] for r in series_rows),
+        "expense_n": sum(r["expense_n"] for r in series_rows),
+        "income_n": sum(r["income_n"] for r in series_rows),
+    }
     prev = _period_totals(con, prev_start, prev_end, scope)
 
     cats = con.execute(
@@ -1763,13 +1960,13 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
     for r in meal_rows:
         is_food_parent = (r["parent_name"] is None and r["category_name"] == "食品餐饮")
         if not is_food_parent and r["category_name"] == "奶茶":
-            key = "奶茶"
+            mkey = "奶茶"
         else:
-            key = r["category_name"] if (not is_food_parent and r["category_name"] in meal_names) else "其他"
-        meal_data[key]["amount_cents"] += r["amount_cents"]
-        meal_data[key]["count"] += r["n"]
-        if key != "其他" and meal_data[key]["category_id"] is None:
-            meal_data[key]["category_id"] = r["category_id"]
+            mkey = r["category_name"] if (not is_food_parent and r["category_name"] in meal_names) else "其他"
+        meal_data[mkey]["amount_cents"] += r["amount_cents"]
+        meal_data[mkey]["count"] += r["n"]
+        if mkey != "其他" and meal_data[mkey]["category_id"] is None:
+            meal_data[mkey]["category_id"] = r["category_id"]
     for item in meal_data.values():
         item["avg_cents"] = round(item["amount_cents"] / item["count"]) if item["count"] else 0
     meal_total = sum(item["amount_cents"] for item in meal_data.values())
@@ -1786,25 +1983,110 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
         "other": meal_data["其他"],
     }
 
-    accounts = con.execute("SELECT id, type FROM accounts WHERE archived = 0").fetchall()
+    # O(1) materialized pre-period base + single-pass range deltas (eliminates 124 N+1 queries!).
+    accounts = con.execute("SELECT id, type, opening_cents FROM accounts WHERE archived = 0").fetchall()
+    acc_type = {a["id"]: a["type"] for a in accounts}
+    bal = {a["id"]: a["opening_cents"] for a in accounts}
+    start_month = start[:7]
+
+    for r in con.execute(
+        """SELECT account_id, SUM(delta_cents) AS v
+           FROM monthly_account_deltas
+           WHERE month < ?
+           GROUP BY account_id""",
+        (start_month,),
+    ):
+        if r["account_id"] in bal:
+            bal[r["account_id"]] += r["v"]
+
     asset_series = []
-    for d in asset_dates:
+    if asset_dates:
         if period == "year":
-            if d[:7] == today.strftime("%Y-%m"):
-                as_of = (today + timedelta(days=1)).isoformat()
-            else:
-                as_of = (date.fromisoformat(d) + timedelta(days=32)).replace(day=1).isoformat()
+            today_month = today.strftime("%Y-%m")
+            m_deltas: dict[str, list[tuple[int, int]]] = {}
+            for r in con.execute(
+                """SELECT month, account_id, delta_cents
+                   FROM monthly_account_deltas
+                   WHERE month >= ? AND month <= ?""",
+                (start[:7], f"{int(key):04d}-12"),
+            ):
+                m_deltas.setdefault(r["month"], []).append((r["account_id"], r["delta_cents"]))
+
+            # If viewing current year, cap current month strictly at `today` (excludes future-dated entries).
+            if any(d[:7] == today_month for d in asset_dates):
+                cm_start = today_month + "-01"
+                cm_end = (today + timedelta(days=1)).isoformat()
+                cm_list: list[tuple[int, int]] = []
+                for r in con.execute(
+                    """SELECT account_id,
+                              SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END) AS v
+                       FROM entries
+                       WHERE account_id IS NOT NULL AND occurred_at >= ? AND occurred_at < ?
+                       GROUP BY account_id""",
+                    (cm_start, cm_end),
+                ):
+                    cm_list.append((r["account_id"], r["v"]))
+                for r in con.execute(
+                    "SELECT from_account_id AS id, -SUM(amount_cents) AS v FROM transfers "
+                    "WHERE from_account_id IS NOT NULL AND date >= ? AND date < ? GROUP BY from_account_id",
+                    (cm_start, cm_end),
+                ):
+                    cm_list.append((r["id"], r["v"]))
+                for r in con.execute(
+                    "SELECT to_account_id AS id, SUM(amount_cents) AS v FROM transfers "
+                    "WHERE to_account_id IS NOT NULL AND date >= ? AND date < ? GROUP BY to_account_id",
+                    (cm_start, cm_end),
+                ):
+                    cm_list.append((r["id"], r["v"]))
+                m_deltas[today_month] = cm_list
+
+            for d in asset_dates:
+                for aid, dv in m_deltas.get(d[:7], ()):
+                    if aid in bal:
+                        bal[aid] += dv
+                assets = sum(v for aid, v in bal.items() if acc_type[aid] != "liability")
+                debt = sum(-v for aid, v in bal.items() if acc_type[aid] == "liability")
+                asset_series.append({
+                    "date": d,
+                    "assets_cents": assets,
+                    "liabilities_cents": debt,
+                    "net_cents": assets - debt,
+                })
         else:
-            as_of = (date.fromisoformat(d) + timedelta(days=1)).isoformat()
-        bmap = _balance_map(con, as_of)
-        assets = sum(bmap.get(a["id"], 0) for a in accounts if a["type"] != "liability")
-        debt = sum(-bmap.get(a["id"], 0) for a in accounts if a["type"] == "liability")
-        asset_series.append({
-            "date": d,
-            "assets_cents": assets,
-            "liabilities_cents": debt,
-            "net_cents": assets - debt,
-        })
+            d_deltas: dict[str, list[tuple[int, int]]] = {}
+            range_end = (date.fromisoformat(asset_dates[-1]) + timedelta(days=1)).isoformat()
+            for r in con.execute(
+                """SELECT substr(occurred_at, 1, 10) AS d, account_id,
+                          SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END) AS v
+                   FROM entries
+                   WHERE account_id IS NOT NULL AND occurred_at >= ? AND occurred_at < ?
+                   GROUP BY d, account_id""",
+                (start, range_end),
+            ):
+                d_deltas.setdefault(r["d"], []).append((r["account_id"], r["v"]))
+            for r in con.execute(
+                """SELECT date AS d, from_account_id, to_account_id, amount_cents
+                   FROM transfers
+                   WHERE date >= ? AND date < ?""",
+                (start, range_end),
+            ):
+                if r["from_account_id"] is not None:
+                    d_deltas.setdefault(r["d"], []).append((r["from_account_id"], -r["amount_cents"]))
+                if r["to_account_id"] is not None:
+                    d_deltas.setdefault(r["d"], []).append((r["to_account_id"], r["amount_cents"]))
+
+            for d in asset_dates:
+                for aid, dv in d_deltas.get(d, ()):
+                    if aid in bal:
+                        bal[aid] += dv
+                assets = sum(v for aid, v in bal.items() if acc_type[aid] != "liability")
+                debt = sum(-v for aid, v in bal.items() if acc_type[aid] == "liability")
+                asset_series.append({
+                    "date": d,
+                    "assets_cents": assets,
+                    "liabilities_cents": debt,
+                    "net_cents": assets - debt,
+                })
 
     return {
         "period": period,
@@ -1838,7 +2120,7 @@ def stats(period: str = "month", key: str = "", scope: str = "personal", con=Dep
 @router.get("/settings")
 def settings(con=Depends(get_con)):
     counts = con.execute(
-        """SELECT (SELECT COUNT(*) FROM entries) AS entries,
+        """SELECT (SELECT COALESCE(SUM(entry_count), 0) FROM monthly_summary) AS entries,
                   (SELECT COUNT(*) FROM categories) AS categories,
                   (SELECT COUNT(*) FROM accounts) AS accounts"""
     ).fetchone()
@@ -1849,6 +2131,87 @@ def settings(con=Depends(get_con)):
         "counts": dict(counts),
         "version": __version__,
     }
+
+
+@router.get("/settings/health-check")
+def settings_health_check(con=Depends(get_con)):
+    """Lightweight read-only data integrity & anomaly scan."""
+    zero_total = con.execute(
+        "SELECT COUNT(*) FROM entries WHERE amount_cents <= 0"
+    ).fetchone()[0]
+    zero_items = [
+        entry_dict(r) for r in con.execute(
+            ENTRY_SQL + " WHERE e.amount_cents <= 0 ORDER BY e.occurred_at DESC, e.id DESC LIMIT 20"
+        ).fetchall()
+    ]
+
+    orphan_batches = [
+        dict(r) for r in con.execute(
+            """SELECT b.id, b.source, b.filename, b.imported, b.refunds, b.refunded_cents, b.created_at,
+                      (SELECT COUNT(*) FROM import_refunds ir
+                       JOIN entries e ON e.id = ir.entry_id
+                       WHERE ir.batch_id = b.id) AS active_refunds,
+                      (SELECT COALESCE(SUM(ir.amount_cents), 0) FROM import_refunds ir
+                       JOIN entries e ON e.id = ir.entry_id
+                       WHERE ir.batch_id = b.id) AS active_refund_cents
+               FROM import_batches b
+               WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.import_batch = b.id)
+               ORDER BY b.created_at DESC"""
+        ).fetchall()
+    ]
+
+    uncategorized = con.execute(
+        "SELECT COUNT(*) FROM entries WHERE category_id IS NULL AND source != 'reconcile'"
+    ).fetchone()[0]
+
+    # Verify account_rollups against raw entries + transfers
+    raw_flow: dict[int, int] = {}
+    for r in con.execute(
+        """SELECT account_id,
+                  COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END), 0) AS v
+           FROM entries WHERE account_id IS NOT NULL GROUP BY account_id"""
+    ):
+        raw_flow[r["account_id"]] = raw_flow.get(r["account_id"], 0) + r["v"]
+    for r in con.execute(
+        "SELECT to_account_id AS aid, COALESCE(SUM(amount_cents), 0) AS v FROM transfers GROUP BY to_account_id"
+    ):
+        raw_flow[r["aid"]] = raw_flow.get(r["aid"], 0) + r["v"]
+    for r in con.execute(
+        "SELECT from_account_id AS aid, COALESCE(SUM(amount_cents), 0) AS v FROM transfers GROUP BY from_account_id"
+    ):
+        raw_flow[r["aid"]] = raw_flow.get(r["aid"], 0) - r["v"]
+
+    rollup_flow = {
+        r["account_id"]: r["flow_cents"]
+        for r in con.execute("SELECT account_id, flow_cents FROM account_rollups")
+    }
+    acc_names = {r["id"]: r["name"] for r in con.execute("SELECT id, name FROM accounts")}
+    drifted = []
+    for aid in sorted(set(raw_flow) | set(rollup_flow)):
+        diff = raw_flow.get(aid, 0) - rollup_flow.get(aid, 0)
+        if diff != 0:
+            drifted.append({
+                "account_id": aid,
+                "name": acc_names.get(aid, f"账户#{aid}"),
+                "drift_cents": diff,
+            })
+
+    issues = zero_total + len(orphan_batches) + uncategorized + len(drifted)
+    return {
+        "ok": issues == 0,
+        "issues": issues,
+        "zero_count": zero_total,
+        "zero_items": zero_items,
+        "orphan_batches": orphan_batches,
+        "uncategorized": uncategorized,
+        "rollup_drift": drifted,
+    }
+
+
+@router.post("/settings/rebuild-rollups")
+def settings_rebuild_rollups(con=Depends(get_con)):
+    db.rebuild_rollups(con)
+    return {"ok": True}
 
 
 @router.post("/settings/reset")

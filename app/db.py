@@ -7,6 +7,7 @@ Local-first: one SQLite file under
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
 import threading
 import time
@@ -22,6 +23,31 @@ LEGACY_DB = Path.home() / "Library" / "Application Support" / "JingZhi" / "jingz
 
 _MIGRATED = False
 _MIGRATE_LOCK = threading.Lock()
+_ENSURED_DIRS: set[str] = set()
+
+# Bounded LIFO connection pool: keeps 1-2 hot connections warm (preserving SQLite
+# page cache) without ever leaking FDs when anyio rotates worker threads.
+_POOL_MAX = 8
+_POOL_LOCK = threading.Lock()
+_POOL: queue.LifoQueue[tuple[str, sqlite3.Connection]] = queue.LifoQueue(maxsize=_POOL_MAX)
+_POOL_GENERATION = 0
+
+# Monotonic data version bumped on every write for O(1) frontend SWR cache invalidation.
+_VERSION_LOCK = threading.Lock()
+_DATA_VERSION = 1
+
+ROLLUPS_VERSION = "1"
+
+
+def get_data_version() -> int:
+    return _DATA_VERSION
+
+
+def bump_data_version() -> int:
+    global _DATA_VERSION
+    with _VERSION_LOCK:
+        _DATA_VERSION += 1
+        return _DATA_VERSION
 
 
 def _legacy_paths() -> list[Path]:
@@ -66,6 +92,7 @@ def _ensure_db() -> None:
         except (sqlite3.Error, OSError) as exc:
             tmp.unlink(missing_ok=True)
             print(f"[db] migration failed ({exc}); starting with a new database, old file kept at {old}")
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS categories (
@@ -135,7 +162,6 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_external
     ON entries(external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_date     ON entries(occurred_at);
-CREATE INDEX IF NOT EXISTS idx_entries_usage    ON entries(usage);
 CREATE INDEX IF NOT EXISTS idx_entries_claim    ON entries(claim_id);
 CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category_id);
 
@@ -189,6 +215,333 @@ CREATE TABLE IF NOT EXISTS import_refunds (
 
 CREATE INDEX IF NOT EXISTS idx_import_refunds_batch ON import_refunds(batch_id);
 CREATE INDEX IF NOT EXISTS idx_import_refunds_entry ON import_refunds(entry_id);
+
+-- O(1) materialized rollup tables maintained atomically by triggers (< 30 KB for 50k rows)
+CREATE TABLE IF NOT EXISTS account_rollups (
+    account_id  INTEGER PRIMARY KEY,
+    flow_cents  INTEGER NOT NULL DEFAULT 0,
+    entry_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS monthly_account_deltas (
+    month       TEXT    NOT NULL,
+    account_id  INTEGER NOT NULL,
+    delta_cents INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS monthly_summary (
+    month          TEXT    PRIMARY KEY,
+    entry_count    INTEGER NOT NULL DEFAULT 0,
+    personal_cents INTEGER NOT NULL DEFAULT 0,
+    personal_count INTEGER NOT NULL DEFAULT 0,
+    nobudget_cents INTEGER NOT NULL DEFAULT 0,
+    nobudget_count INTEGER NOT NULL DEFAULT 0,
+    fixed_cents    INTEGER NOT NULL DEFAULT 0,
+    fixed_count    INTEGER NOT NULL DEFAULT 0,
+    work_cents     INTEGER NOT NULL DEFAULT 0,
+    work_count     INTEGER NOT NULL DEFAULT 0,
+    income_cents   INTEGER NOT NULL DEFAULT 0,
+    expense_cents  INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+PERF_INDEXES = """
+DROP INDEX IF EXISTS idx_entries_usage;
+CREATE INDEX IF NOT EXISTS idx_entries_occurred_id
+    ON entries(occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_usage_date
+    ON entries(usage, occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_account_date
+    ON entries(account_id, occurred_at, kind, amount_cents);
+CREATE INDEX IF NOT EXISTS idx_entries_stats_cover
+    ON entries(occurred_at, kind, usage, exclude_stats, exclude_daily, exclude_budget, amount_cents, category_id, account_id);
+CREATE INDEX IF NOT EXISTS idx_entries_kind_date_cover
+    ON entries(kind, occurred_at, usage, exclude_stats, exclude_daily, exclude_budget, amount_cents, category_id);
+DROP INDEX IF EXISTS idx_entries_kind_usage_cover;
+CREATE INDEX IF NOT EXISTS idx_entries_project
+    ON entries(project) WHERE project != '';
+CREATE INDEX IF NOT EXISTS idx_transfers_from
+    ON transfers(from_account_id, date, amount_cents);
+CREATE INDEX IF NOT EXISTS idx_transfers_to
+    ON transfers(to_account_id, date, amount_cents);
+"""
+
+# Atomic SQLite triggers keeping account_rollups, monthly_account_deltas, and monthly_summary
+# 100% consistent across INSERT, UPDATE, DELETE, bulk edits, imports, refunds, and undos.
+ROLLUP_TRIGGERS = """
+DROP TRIGGER IF EXISTS trg_entries_ai_rollup;
+DROP TRIGGER IF EXISTS trg_entries_ad_rollup;
+DROP TRIGGER IF EXISTS trg_entries_au_rollup;
+DROP TRIGGER IF EXISTS trg_transfers_ai_rollup;
+DROP TRIGGER IF EXISTS trg_transfers_ad_rollup;
+DROP TRIGGER IF EXISTS trg_transfers_au_rollup;
+DROP TRIGGER IF EXISTS trg_accounts_ad_rollup;
+
+CREATE TRIGGER trg_entries_ai_rollup AFTER INSERT ON entries
+BEGIN
+    -- 1) account_rollups
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.account_id,
+           CASE WHEN NEW.kind='income' THEN NEW.amount_cents ELSE -NEW.amount_cents END,
+           1
+    WHERE NEW.account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET
+        flow_cents  = flow_cents + excluded.flow_cents,
+        entry_count = entry_count + 1;
+
+    -- 2) monthly_account_deltas
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.occurred_at, 1, 7),
+           NEW.account_id,
+           CASE WHEN NEW.kind='income' THEN NEW.amount_cents ELSE -NEW.amount_cents END
+    WHERE NEW.account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET
+        delta_cents = delta_cents + excluded.delta_cents;
+
+    -- 3) monthly_summary
+    INSERT INTO monthly_summary(
+        month, entry_count,
+        personal_cents, personal_count,
+        nobudget_cents, nobudget_count,
+        fixed_cents, fixed_count,
+        work_cents, work_count,
+        income_cents, expense_cents
+    ) VALUES (
+        substr(NEW.occurred_at, 1, 7),
+        1,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=0 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=1 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=1 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=1 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=1 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='work' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='work' AND NEW.exclude_stats=0 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='income' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END
+    )
+    ON CONFLICT(month) DO UPDATE SET
+        entry_count    = entry_count + 1,
+        personal_cents = personal_cents + excluded.personal_cents,
+        personal_count = personal_count + excluded.personal_count,
+        nobudget_cents = nobudget_cents + excluded.nobudget_cents,
+        nobudget_count = nobudget_count + excluded.nobudget_count,
+        fixed_cents    = fixed_cents + excluded.fixed_cents,
+        fixed_count    = fixed_count + excluded.fixed_count,
+        work_cents     = work_cents + excluded.work_cents,
+        work_count     = work_count + excluded.work_count,
+        income_cents   = income_cents + excluded.income_cents,
+        expense_cents  = expense_cents + excluded.expense_cents;
+END;
+
+CREATE TRIGGER trg_entries_ad_rollup AFTER DELETE ON entries
+BEGIN
+    UPDATE account_rollups
+    SET flow_cents  = flow_cents - (CASE WHEN OLD.kind='income' THEN OLD.amount_cents ELSE -OLD.amount_cents END),
+        entry_count = entry_count - 1
+    WHERE OLD.account_id IS NOT NULL AND account_id = OLD.account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents - (CASE WHEN OLD.kind='income' THEN OLD.amount_cents ELSE -OLD.amount_cents END)
+    WHERE OLD.account_id IS NOT NULL
+      AND month = substr(OLD.occurred_at, 1, 7)
+      AND account_id = OLD.account_id;
+
+    UPDATE monthly_summary SET
+        entry_count    = entry_count - 1,
+        personal_cents = personal_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=0 THEN OLD.amount_cents ELSE 0 END),
+        personal_count = personal_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=0 THEN 1 ELSE 0 END),
+        nobudget_cents = nobudget_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=1 THEN OLD.amount_cents ELSE 0 END),
+        nobudget_count = nobudget_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=1 THEN 1 ELSE 0 END),
+        fixed_cents    = fixed_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=1 THEN OLD.amount_cents ELSE 0 END),
+        fixed_count    = fixed_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=1 THEN 1 ELSE 0 END),
+        work_cents     = work_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='work' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END),
+        work_count     = work_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='work' AND OLD.exclude_stats=0 THEN 1 ELSE 0 END),
+        income_cents   = income_cents - (CASE WHEN OLD.kind='income' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END),
+        expense_cents  = expense_cents - (CASE WHEN OLD.kind='expense' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END)
+    WHERE month = substr(OLD.occurred_at, 1, 7);
+
+    DELETE FROM monthly_summary
+    WHERE month = substr(OLD.occurred_at, 1, 7) AND entry_count <= 0;
+END;
+
+CREATE TRIGGER trg_entries_au_rollup AFTER UPDATE OF
+    kind, occurred_at, amount_cents, account_id, usage, exclude_stats, exclude_daily, exclude_budget
+ON entries
+BEGIN
+    -- Subtract OLD contribution
+    UPDATE account_rollups
+    SET flow_cents  = flow_cents - (CASE WHEN OLD.kind='income' THEN OLD.amount_cents ELSE -OLD.amount_cents END),
+        entry_count = entry_count - 1
+    WHERE OLD.account_id IS NOT NULL AND account_id = OLD.account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents - (CASE WHEN OLD.kind='income' THEN OLD.amount_cents ELSE -OLD.amount_cents END)
+    WHERE OLD.account_id IS NOT NULL
+      AND month = substr(OLD.occurred_at, 1, 7)
+      AND account_id = OLD.account_id;
+
+    UPDATE monthly_summary SET
+        entry_count    = entry_count - 1,
+        personal_cents = personal_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=0 THEN OLD.amount_cents ELSE 0 END),
+        personal_count = personal_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=0 THEN 1 ELSE 0 END),
+        nobudget_cents = nobudget_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=1 THEN OLD.amount_cents ELSE 0 END),
+        nobudget_count = nobudget_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=0 AND OLD.exclude_budget=1 THEN 1 ELSE 0 END),
+        fixed_cents    = fixed_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=1 THEN OLD.amount_cents ELSE 0 END),
+        fixed_count    = fixed_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='personal' AND OLD.exclude_stats=0 AND OLD.exclude_daily=1 THEN 1 ELSE 0 END),
+        work_cents     = work_cents - (CASE WHEN OLD.kind='expense' AND OLD.usage='work' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END),
+        work_count     = work_count - (CASE WHEN OLD.kind='expense' AND OLD.usage='work' AND OLD.exclude_stats=0 THEN 1 ELSE 0 END),
+        income_cents   = income_cents - (CASE WHEN OLD.kind='income' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END),
+        expense_cents  = expense_cents - (CASE WHEN OLD.kind='expense' AND OLD.exclude_stats=0 THEN OLD.amount_cents ELSE 0 END)
+    WHERE month = substr(OLD.occurred_at, 1, 7);
+
+    DELETE FROM monthly_summary
+    WHERE month = substr(OLD.occurred_at, 1, 7) AND entry_count <= 0;
+
+    -- Add NEW contribution
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.account_id,
+           CASE WHEN NEW.kind='income' THEN NEW.amount_cents ELSE -NEW.amount_cents END,
+           1
+    WHERE NEW.account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET
+        flow_cents  = flow_cents + excluded.flow_cents,
+        entry_count = entry_count + 1;
+
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.occurred_at, 1, 7),
+           NEW.account_id,
+           CASE WHEN NEW.kind='income' THEN NEW.amount_cents ELSE -NEW.amount_cents END
+    WHERE NEW.account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET
+        delta_cents = delta_cents + excluded.delta_cents;
+
+    INSERT INTO monthly_summary(
+        month, entry_count,
+        personal_cents, personal_count,
+        nobudget_cents, nobudget_count,
+        fixed_cents, fixed_count,
+        work_cents, work_count,
+        income_cents, expense_cents
+    ) VALUES (
+        substr(NEW.occurred_at, 1, 7),
+        1,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=0 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=1 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=0 AND NEW.exclude_budget=1 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=1 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='personal' AND NEW.exclude_stats=0 AND NEW.exclude_daily=1 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='work' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.usage='work' AND NEW.exclude_stats=0 THEN 1 ELSE 0 END,
+        CASE WHEN NEW.kind='income' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END,
+        CASE WHEN NEW.kind='expense' AND NEW.exclude_stats=0 THEN NEW.amount_cents ELSE 0 END
+    )
+    ON CONFLICT(month) DO UPDATE SET
+        entry_count    = entry_count + 1,
+        personal_cents = personal_cents + excluded.personal_cents,
+        personal_count = personal_count + excluded.personal_count,
+        nobudget_cents = nobudget_cents + excluded.nobudget_cents,
+        nobudget_count = nobudget_count + excluded.nobudget_count,
+        fixed_cents    = fixed_cents + excluded.fixed_cents,
+        fixed_count    = fixed_count + excluded.fixed_count,
+        work_cents     = work_cents + excluded.work_cents,
+        work_count     = work_count + excluded.work_count,
+        income_cents   = income_cents + excluded.income_cents,
+        expense_cents  = expense_cents + excluded.expense_cents;
+END;
+
+CREATE TRIGGER trg_transfers_ai_rollup AFTER INSERT ON transfers
+BEGIN
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.from_account_id, -NEW.amount_cents, 0
+    WHERE NEW.from_account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET flow_cents = flow_cents + excluded.flow_cents;
+
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.to_account_id, NEW.amount_cents, 0
+    WHERE NEW.to_account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET flow_cents = flow_cents + excluded.flow_cents;
+
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.date, 1, 7), NEW.from_account_id, -NEW.amount_cents
+    WHERE NEW.from_account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET delta_cents = delta_cents + excluded.delta_cents;
+
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.date, 1, 7), NEW.to_account_id, NEW.amount_cents
+    WHERE NEW.to_account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET delta_cents = delta_cents + excluded.delta_cents;
+END;
+
+CREATE TRIGGER trg_transfers_ad_rollup AFTER DELETE ON transfers
+BEGIN
+    UPDATE account_rollups
+    SET flow_cents = flow_cents + OLD.amount_cents
+    WHERE OLD.from_account_id IS NOT NULL AND account_id = OLD.from_account_id;
+
+    UPDATE account_rollups
+    SET flow_cents = flow_cents - OLD.amount_cents
+    WHERE OLD.to_account_id IS NOT NULL AND account_id = OLD.to_account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents + OLD.amount_cents
+    WHERE OLD.from_account_id IS NOT NULL
+      AND month = substr(OLD.date, 1, 7) AND account_id = OLD.from_account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents - OLD.amount_cents
+    WHERE OLD.to_account_id IS NOT NULL
+      AND month = substr(OLD.date, 1, 7) AND account_id = OLD.to_account_id;
+END;
+
+CREATE TRIGGER trg_transfers_au_rollup AFTER UPDATE OF date, from_account_id, to_account_id, amount_cents ON transfers
+BEGIN
+    UPDATE account_rollups
+    SET flow_cents = flow_cents + OLD.amount_cents
+    WHERE OLD.from_account_id IS NOT NULL AND account_id = OLD.from_account_id;
+
+    UPDATE account_rollups
+    SET flow_cents = flow_cents - OLD.amount_cents
+    WHERE OLD.to_account_id IS NOT NULL AND account_id = OLD.to_account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents + OLD.amount_cents
+    WHERE OLD.from_account_id IS NOT NULL
+      AND month = substr(OLD.date, 1, 7) AND account_id = OLD.from_account_id;
+
+    UPDATE monthly_account_deltas
+    SET delta_cents = delta_cents - OLD.amount_cents
+    WHERE OLD.to_account_id IS NOT NULL
+      AND month = substr(OLD.date, 1, 7) AND account_id = OLD.to_account_id;
+
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.from_account_id, -NEW.amount_cents, 0
+    WHERE NEW.from_account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET flow_cents = flow_cents + excluded.flow_cents;
+
+    INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+    SELECT NEW.to_account_id, NEW.amount_cents, 0
+    WHERE NEW.to_account_id IS NOT NULL
+    ON CONFLICT(account_id) DO UPDATE SET flow_cents = flow_cents + excluded.flow_cents;
+
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.date, 1, 7), NEW.from_account_id, -NEW.amount_cents
+    WHERE NEW.from_account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET delta_cents = delta_cents + excluded.delta_cents;
+
+    INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+    SELECT substr(NEW.date, 1, 7), NEW.to_account_id, NEW.amount_cents
+    WHERE NEW.to_account_id IS NOT NULL
+    ON CONFLICT(month, account_id) DO UPDATE SET delta_cents = delta_cents + excluded.delta_cents;
+END;
+
+CREATE TRIGGER trg_accounts_ad_rollup AFTER DELETE ON accounts
+BEGIN
+    DELETE FROM account_rollups WHERE account_id = OLD.id;
+    DELETE FROM monthly_account_deltas WHERE account_id = OLD.id;
+END;
 """
 
 # (parent, [(child, icon), ...], color)
@@ -230,14 +583,102 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def connect() -> sqlite3.Connection:
-    _ensure_db()
-    APP_SUPPORT.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(DB_PATH), timeout=5, check_same_thread=False)
+def _configure_connection(con: sqlite3.Connection) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA busy_timeout = 5000")
+    con.execute("PRAGMA synchronous = NORMAL")
+    con.execute("PRAGMA cache_size = -16000")
+    con.execute("PRAGMA temp_store = MEMORY")
+    con.execute("PRAGMA mmap_size = 67108864")
     return con
+
+
+def _ensure_parent_dir() -> None:
+    d = str(DB_PATH.parent)
+    if d not in _ENSURED_DIRS:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _ENSURED_DIRS.add(d)
+
+
+def connect() -> sqlite3.Connection:
+    """Open a new SQLite connection (caller owns closing it)."""
+    _ensure_db()
+    _ensure_parent_dir()
+    con = sqlite3.connect(str(DB_PATH), timeout=5, check_same_thread=False)
+    return _configure_connection(con)
+
+
+def acquire_connection() -> tuple[sqlite3.Connection, int]:
+    """Borrow a warm SQLite connection from the bounded LIFO pool."""
+    _ensure_db()
+    target = str(DB_PATH)
+    gen = _POOL_GENERATION
+    while True:
+        try:
+            path_str, con = _POOL.get_nowait()
+        except queue.Empty:
+            return connect(), gen
+        if path_str == target:
+            try:
+                _ = con.in_transaction
+                return con, gen
+            except sqlite3.ProgrammingError:
+                pass
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+
+
+def release_connection(con: sqlite3.Connection, gen: int) -> None:
+    """Return a borrowed connection to the pool, or close it if pool is full/stale."""
+    try:
+        if con.in_transaction:
+            con.rollback()
+    except sqlite3.Error:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+        return
+
+    if gen != _POOL_GENERATION:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+        return
+
+    try:
+        _POOL.put_nowait((str(DB_PATH), con))
+    except queue.Full:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+
+
+def get_connection() -> sqlite3.Connection:
+    """Convenience helper returning a warm connection (caller should call release_connection or close)."""
+    con, _ = acquire_connection()
+    return con
+
+
+def close_all_connections() -> None:
+    """Invalidate and close all idle pooled connections (used around DB restore/shutdown)."""
+    global _POOL_GENERATION
+    with _POOL_LOCK:
+        _POOL_GENERATION += 1
+        while True:
+            try:
+                _, con = _POOL.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
 
 
 def _insert_category(con: sqlite3.Connection, name: str, parent_id, icon, color, sort) -> int:
@@ -248,8 +689,92 @@ def _insert_category(con: sqlite3.Connection, name: str, parent_id, icon, color,
     return int(cur.lastrowid)
 
 
+def rebuild_rollups(con: sqlite3.Connection) -> None:
+    """Rebuild all O(1) rollup tables from ground-truth entries & transfers."""
+    con.execute("DELETE FROM account_rollups")
+    con.execute("DELETE FROM monthly_account_deltas")
+    con.execute("DELETE FROM monthly_summary")
+
+    con.execute(
+        """INSERT INTO account_rollups(account_id, flow_cents, entry_count)
+           SELECT account_id, SUM(flow), SUM(cnt)
+           FROM (
+               SELECT account_id,
+                      SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END) AS flow,
+                      COUNT(*) AS cnt
+               FROM entries WHERE account_id IS NOT NULL GROUP BY account_id
+               UNION ALL
+               SELECT from_account_id AS account_id, -SUM(amount_cents) AS flow, 0 AS cnt
+               FROM transfers WHERE from_account_id IS NOT NULL GROUP BY from_account_id
+               UNION ALL
+               SELECT to_account_id AS account_id, SUM(amount_cents) AS flow, 0 AS cnt
+               FROM transfers WHERE to_account_id IS NOT NULL GROUP BY to_account_id
+           )
+           GROUP BY account_id"""
+    )
+
+    con.execute(
+        """INSERT INTO monthly_account_deltas(month, account_id, delta_cents)
+           SELECT m, account_id, SUM(delta)
+           FROM (
+               SELECT substr(occurred_at, 1, 7) AS m, account_id,
+                      SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END) AS delta
+               FROM entries WHERE account_id IS NOT NULL
+               GROUP BY substr(occurred_at, 1, 7), account_id
+               UNION ALL
+               SELECT substr(date, 1, 7) AS m, from_account_id AS account_id, -SUM(amount_cents) AS delta
+               FROM transfers WHERE from_account_id IS NOT NULL
+               GROUP BY substr(date, 1, 7), from_account_id
+               UNION ALL
+               SELECT substr(date, 1, 7) AS m, to_account_id AS account_id, SUM(amount_cents) AS delta
+               FROM transfers WHERE to_account_id IS NOT NULL
+               GROUP BY substr(date, 1, 7), to_account_id
+           )
+           GROUP BY m, account_id"""
+    )
+
+    con.execute(
+        """INSERT INTO monthly_summary(
+               month, entry_count,
+               personal_cents, personal_count,
+               nobudget_cents, nobudget_count,
+               fixed_cents, fixed_count,
+               work_cents, work_count,
+               income_cents, expense_cents
+           )
+           SELECT substr(occurred_at, 1, 7) AS m,
+                  COUNT(*),
+                  COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                               AND exclude_daily=0 AND exclude_budget=0 THEN amount_cents END), 0),
+                  COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                             AND exclude_daily=0 AND exclude_budget=0 THEN 1 END),
+                  COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                               AND exclude_daily=0 AND exclude_budget=1 THEN amount_cents END), 0),
+                  COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                             AND exclude_daily=0 AND exclude_budget=1 THEN 1 END),
+                  COALESCE(SUM(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                               AND exclude_daily=1 THEN amount_cents END), 0),
+                  COUNT(CASE WHEN kind='expense' AND usage='personal' AND exclude_stats=0
+                             AND exclude_daily=1 THEN 1 END),
+                  COALESCE(SUM(CASE WHEN kind='expense' AND usage='work' AND exclude_stats=0
+                               THEN amount_cents END), 0),
+                  COUNT(CASE WHEN kind='expense' AND usage='work' AND exclude_stats=0 THEN 1 END),
+                  COALESCE(SUM(CASE WHEN kind='income' AND exclude_stats=0
+                               THEN amount_cents END), 0),
+                  COALESCE(SUM(CASE WHEN kind='expense' AND exclude_stats=0
+                               THEN amount_cents END), 0)
+           FROM entries
+           GROUP BY m"""
+    )
+
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('rollups_version', ?)",
+        (ROLLUPS_VERSION,),
+    )
+
+
 def _migrate(con: sqlite3.Connection) -> None:
-    """Add columns introduced after the first release."""
+    """Add columns, indexes, and rollup triggers introduced after the first release."""
     cols = {r["name"] for r in con.execute("PRAGMA table_info(accounts)")}
     if "type" not in cols:
         con.execute("ALTER TABLE accounts ADD COLUMN type TEXT NOT NULL DEFAULT 'asset'")
@@ -268,10 +793,17 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "refunded_cents" not in bcols:
         con.execute("ALTER TABLE import_batches ADD COLUMN refunded_cents INTEGER NOT NULL DEFAULT 0")
 
+    con.executescript(PERF_INDEXES)
+    con.executescript(ROLLUP_TRIGGERS)
+
+    ver_row = con.execute("SELECT value FROM settings WHERE key='rollups_version'").fetchone()
+    if not ver_row or ver_row["value"] != ROLLUPS_VERSION:
+        rebuild_rollups(con)
+
 
 def init_db() -> None:
     _ensure_db()
-    APP_SUPPORT.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_dir()
     con = connect()
     try:
         con.execute("PRAGMA journal_mode = WAL")
@@ -303,3 +835,4 @@ def init_db() -> None:
         con.commit()
     finally:
         con.close()
+    bump_data_version()
